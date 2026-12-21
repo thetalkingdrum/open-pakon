@@ -22,6 +22,8 @@ struct Args {
     setup: bool,
     teardown: bool,
     light_cal: bool,
+    /// Light calibration, then one visible LED at a time; JSON written here.
+    one_led: Option<PathBuf>,
     scan_code: bool,
     recalibrate: bool,
     ignore_lamp: bool,
@@ -50,6 +52,7 @@ fn usage() {
          \x20      pakon_replay --scan FILE [--image OUT] [--drain] [--autostop] [--advance]\n\
          \x20      pakon_replay --setup --eeprom-dir DIR [--base N] [--teardown]\n\
          \x20      pakon_replay --light-cal --eeprom-dir DIR [--base N] [--ir on|off] [--flat-out FILE] [--ignore-lamp]\n\
+         \x20      pakon_replay --one-led OUT.json --eeprom-dir DIR [--ir on|off] [--ignore-lamp]   (no film)\n\
          \x20      pakon_replay --scan-code --eeprom-dir DIR [--base N] [--ir on|off] [--image OUT] [--film c41|bw|bwc41|slide] [--recalibrate] [--max-mb N] [--strips] [--ignore-lamp]\n\
          \x20      pakon_replay --eject [--eject-seconds N] --eeprom-dir DIR\n\
          \x20      pakon_replay --advance-code SECONDS --eeprom-dir DIR\n\
@@ -133,6 +136,10 @@ fn parse() -> Result<Args, i32> {
             "--flat-out" if has => {
                 i += 1;
                 a.flat_out = Some(v[i].clone().into());
+            }
+            "--one-led" if has => {
+                i += 1;
+                a.one_led = Some(v[i].clone().into());
             }
             "--scan" if has => {
                 i += 1;
@@ -245,6 +252,12 @@ fn do_light_cal(a: &Args, dev: &mut Device, e: Eeprom, dir: &Path, ir: bool) -> 
                 say(&format!("  {n:<3}   {:>7}  {:>14}  {:>16}", res.cur[c], res.duty[c], lc::scan_duty(res.duty[c], lc::DENSITY_C41[c], period)));
             }
             say(&format!("  gains {}/{}/{}, offsets {}/{}/{}", res.gain[0], res.gain[1], res.gain[2], res.off[0], res.off[1], res.off[2]));
+            if let Some(path) = &a.one_led {
+                rc = code(one_led(&mut *td.link, &s, t, a.base, &res, path));
+                let r = td.finish();
+                say(&format!("teardown: {}", if r.is_ok() { "OK" } else { "FAILED" }));
+                return rc;
+            }
             let flat = a.flat_out.clone().unwrap_or_else(|| {
                 let b = if a.base != 16 { format!("-base{}", a.base) } else { String::new() };
                 dir.join(format!("flatfield{b}{}.json", if s.mode.ir { "" } else { "-noir" }))
@@ -257,6 +270,30 @@ fn do_light_cal(a: &Args, dev: &mut Device, e: Eeprom, dir: &Path, ir: bool) -> 
     rc
 }
 
+/// One visible LED at a time: how much of each CCD channel comes from it.
+fn one_led(link: &mut dyn Link, s: &session::Session, t: Duration, base: u32, cal: &calib::Cal, path: &Path) -> Result<(), ScanError> {
+    let mut out = out_fn();
+    let steps = calib::one_led_run(link, s, t, cal, &mut out)?;
+    let r = calib::led_shares(&steps, cal).ok_or_else(|| ScanError::Proto("one-led: a capture is missing".into()))?;
+    say("\n=== share of each CCD channel's open-gate level, by LED ===");
+    say("  channel   R LED    G LED    B LED     sum");
+    for (n, row) in ["R", "G", "B"].iter().zip(&r.share) {
+        let p: Vec<String> = row.iter().map(|v| format!("{:6.2}%", v * 100.0)).collect();
+        say(&format!("  {n:<7} {}  {:6.2}%", p.join("  "), row.iter().sum::<f64>() * 100.0));
+    }
+    let across = |c: usize, l: usize| format!("{:.2}..{:.2}%", r.range[c][l].0 * 100.0, r.range[c][l].1 * 100.0);
+    say(&format!("  green LED in the blue channel: {:.2}% ({} across the width)", r.share[2][1] * 100.0, across(2, 1)));
+    say(&format!("  red LED in the blue channel:   {:.2}% ({} across the width)", r.share[2][0] * 100.0, across(2, 0)));
+    if let Some(ir) = r.ir_counts {
+        say(&format!("  IR LED in R/G/B: {:.2}/{:.2}/{:.2} counts", ir[0], ir[1], ir[2]));
+    }
+    say(&format!("  unlit drift over the run: {:+.1}/{:+.1}/{:+.1} counts", r.drift[0], r.drift[1], r.drift[2]));
+    let json = calib::one_led_json(s.eeprom.serial, s.eeprom.model_name(), base, cal, &steps, &r);
+    std::fs::write(path, json).map_err(|e| ScanError::Usb(format!("cannot write '{}': {e}", path.display())))?;
+    say(&format!("one-led -> {}", path.display()));
+    Ok(())
+}
+
 fn run() -> i32 {
     let a = match parse() {
         Ok(a) => a,
@@ -266,7 +303,7 @@ fn run() -> i32 {
     let timeout = Duration::from_millis(a.timeout_ms);
     let ir = a.ir.unwrap_or(!(a.scan_code && a.film == Film::Bw));
     let mut out = out_fn();
-    let wants_session = a.setup || a.light_cal || a.scan_code || a.eject || a.advance_code_s > 0;
+    let wants_session = a.setup || a.light_cal || a.one_led.is_some() || a.scan_code || a.eject || a.advance_code_s > 0;
     if !(a.open || wants_session || a.scan.is_some() || a.advance) {
         usage();
         return 2;
@@ -289,7 +326,7 @@ fn run() -> i32 {
             Err(_) => 1,
         };
     }
-    if a.light_cal {
+    if a.light_cal || a.one_led.is_some() {
         let Ok((e, dir)) = archive(&a) else { return 1 };
         let Ok(mut dev) = open_device() else { return 1 };
         return do_light_cal(&a, &mut dev, e, &dir, ir);

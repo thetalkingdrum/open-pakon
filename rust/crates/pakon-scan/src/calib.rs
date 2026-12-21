@@ -438,6 +438,118 @@ fn light_cal_inner(link: &mut dyn Link, s: &Session, t: Duration, film: Film, wi
     Ok(res)
 }
 
+/// One capture of [`one_led_run`]: which LEDs were lit, and the per-pixel
+/// means it read, [channel][pixel], R, G, B, IR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedStep {
+    pub name: &'static str,
+    /// R, G, B, IR.
+    pub lit: [bool; 4],
+    pub lines: usize,
+    pub mean: Vec<f64>,
+}
+
+/// One visible LED at a time on the open gate, at the calibrated currents
+/// and duties of `cal`: what each LED puts into each CCD channel. A
+/// measurement only; it sends nothing a calibration does not send. With IR
+/// on, the IR LED stays at its calibrated level throughout, for the line
+/// alignment. Leaves the visible LEDs off.
+pub fn one_led_run(link: &mut dyn Link, s: &Session, t: Duration, cal: &Cal, out: Out) -> Result<Vec<LedStep>, ScanError> {
+    let (st, period, ir) = (&s.st, s.led_period(), cal.ir);
+    let steps: [(&'static str, [bool; 3]); 6] = [
+        ("none", [false; 3]),
+        ("R", [true, false, false]),
+        ("G", [false, true, false]),
+        ("B", [false, false, true]),
+        ("RGB", [true; 3]),
+        ("none-after", [false; 3]),
+    ];
+    let mut res = Vec::with_capacity(steps.len());
+    for (name, v) in steps {
+        let lit = [v[0], v[1], v[2], ir];
+        let cur = std::array::from_fn(|c| if lit[c] { cal.cur[c] } else { 0 });
+        let duty = std::array::from_fn(|c| if lit[c] { cal.duty[c] } else { 0 });
+        let enable = u8::from(v.contains(&true)) | (u8::from(ir) << 1);
+        let mut seq = Seq::new();
+        setup::leds(&mut seq, st, enable, leds(cur), duty, period).map_err(|e| ScanError::Param(e.to_string()))?;
+        run(link, &seq, t)?;
+        sleep(200);
+        let (mean, lines) =
+            capture_columns(link, st, ir, t, cal.line_px, cal.black_px, out).inspect_err(|_| out(&format!("one-led: capture '{name}' failed")))?;
+        let lvl: Vec<String> = (0..3).map(|c| format!("{:.0}", Cal::table_mean(&mean, cal.line_px, c, active0(cal), cal.line_px))).collect();
+        out(&format!("one-led {name:<10}: {lines} lines, R/G/B {}", lvl.join("/")));
+        res.push(LedStep { name, lit, lines, mean });
+    }
+    Ok(res)
+}
+
+/// First pixel of the scan window.
+fn active0(cal: &Cal) -> usize {
+    if cal.px0 > 0 { cal.px0 } else { cal.black_px + 20 }
+}
+
+/// Channel `c`'s level in `step` above `none`, over pixels `p0..p1`, less
+/// the shift of the masked pixels.
+fn led_signal(step: &LedStep, none: &LedStep, cal: &Cal, c: usize, p0: usize, p1: usize) -> f64 {
+    let d = |a: usize, b: usize| Cal::table_mean(&step.mean, cal.line_px, c, a, b) - Cal::table_mean(&none.mean, cal.line_px, c, a, b);
+    d(p0, p1) - d(0, cal.black_px)
+}
+
+/// What [`one_led_run`] measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedShares {
+    /// [channel][LED]: the LED's part of the channel's open-gate level.
+    pub share: [[f64; 3]; 3],
+    /// The same over eighths of the scan width: lowest and highest.
+    pub range: [[(f64, f64); 3]; 3],
+    /// Change of the unlit level over the run, counts.
+    pub drift: [f64; 3],
+    /// The IR LED's counts in R, G, B at its calibrated level (masked
+    /// pixels subtracted); None with IR off.
+    pub ir_counts: Option<[f64; 3]>,
+}
+
+pub fn led_shares(steps: &[LedStep], cal: &Cal) -> Option<LedShares> {
+    let get = |n: &str| steps.iter().find(|s| s.name == n);
+    let (none, after, all) = (get("none")?, get("none-after")?, get("RGB")?);
+    let leds = [get("R")?, get("G")?, get("B")?];
+    let (p0, p1) = (active0(cal), cal.line_px);
+    let mut r = LedShares { share: [[0.0; 3]; 3], range: [[(0.0, 0.0); 3]; 3], drift: [0.0; 3], ir_counts: None };
+    for c in 0..3 {
+        for (l, step) in leds.iter().enumerate() {
+            let part = |a: usize, b: usize| led_signal(step, none, cal, c, a, b) / led_signal(all, none, cal, c, a, b);
+            r.share[c][l] = part(p0, p1);
+            let w = (p1 - p0) / 8;
+            r.range[c][l] = (0..8).map(|i| part(p0 + i * w, p0 + (i + 1) * w)).fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        }
+        r.drift[c] = led_signal(after, none, cal, c, p0, p1);
+    }
+    if cal.ir {
+        r.ir_counts = Some(std::array::from_fn(|c| Cal::table_mean(&none.mean, cal.line_px, c, p0, p1) - Cal::table_mean(&none.mean, cal.line_px, c, 0, cal.black_px)));
+    }
+    Some(r)
+}
+
+/// The capture as JSON: the settings, the shares and every per-pixel mean.
+pub fn one_led_json(serial: u32, model: &str, base: u32, cal: &Cal, steps: &[LedStep], r: &LedShares) -> String {
+    let list = |v: &[f64], d: usize| v.iter().map(|x| format!("{x:.d$}")).collect::<Vec<_>>().join(", ");
+    let mut f = format!("{{\n  \"version\": 1,\n  \"source\": \"pakon_replay one-led\",\n  \"date\": \"{}\",\n", iso_now());
+    f += &format!("  \"serial\": {serial},\n  \"model\": \"{model}\",\n  \"base\": {base},\n  \"ir\": {},\n", cal.ir);
+    f += &format!("  \"line_px\": {},\n  \"px0\": {},\n  \"black_px\": {},\n", cal.line_px, cal.px0, cal.black_px);
+    f += &format!("  \"currents\": {:?},\n  \"duties\": {:?},\n  \"afe_gains\": {:?},\n  \"afe_offsets\": {:?},\n", cal.cur, cal.duty, cal.gain, cal.off);
+    let rows: Vec<String> = r.share.iter().map(|v| format!("[{}]", list(v, 5))).collect();
+    f += &format!("  \"share_channel_by_led\": [{}],\n  \"drift\": [{}],\n", rows.join(", "), list(&r.drift, 2));
+    if let Some(ir) = &r.ir_counts {
+        f += &format!("  \"ir_counts\": [{}],\n", list(ir, 3));
+    }
+    f += "  \"steps\": [\n";
+    for (i, s) in steps.iter().enumerate() {
+        let ch: Vec<String> = s.mean.chunks(cal.line_px).map(|c| format!("[{}]", list(c, 1))).collect();
+        f += &format!("    {{\"name\": \"{}\", \"lit\": {:?}, \"lines\": {}, \"mean\": [{}]}}{}\n", s.name, s.lit, s.lines, ch.join(", "), if i + 1 < steps.len() { "," } else { "" });
+    }
+    f + "  ]\n}\n"
+}
+
 fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
