@@ -62,6 +62,7 @@ fn film(su: &str) -> Result<Film, String> {
         min_dmin: [0; 3],
         min_frames: 1,
         max_frames: BATCH as i16,
+        far: None,
         model: [one("pcwf")? / 10, one("ix_pcwf")? / 10, one("nonFlashAdj")? / 10],
     })
 }

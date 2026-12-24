@@ -508,18 +508,13 @@ CNA, DRA, ContrastAdjust) and PSI 2.4's KCDFS. `PAKON_NATIVE_IMAGES=DIR` adds
 your own analysis pictures (`.npy`, rows x columns x 3, 12-bit RPD). The app
 itself does not load `PakonIMAu.dll`.
 
-One thing to check in the reference [INF]: FOS's third argument looks like the
-whole 56-byte SBA block, whose word at `+0x24` is
-`orderFpoUseExpandedSatLimit` (1 in the default `.dpi`); the host passes only
-`fpo`, so that option reads 0 here. The port follows the host.
-
 | Step | Function | Inputs |
 |---|---|---|
 | decode the SBA tables | `SbaDecodePcode` `0x102884b0` | `oem/ansel/sba/Pcode/pcode-dls_1.7` |
 | hue weighting table | `Makesfs` `0x102ac820` | `Sfs/sfsTable35`; out = object `+0x2c` |
 | per frame: 24×36 sample grid | `createAlgData` `0x1028ceb0` | planar 16-bit RPD, `minDmin` aim |
 | per frame: pass 1 | `Sba()` `0x1028b8d0`, mode 1 | DPI block (`FUN_10214e30`), command switches |
-| roll: FOS | `SbaCalcFosResults` `0x1028f570` | first `maxFramesToFos` frames, reference `fpo` |
+| roll: FOS | `SbaCalcFosResults` `0x1028f570` | first `maxFramesToFos` frames, the same DPI block (`fpo`, `orderFpo*`) |
 | per frame: pass 2 | `Sba()` mode 2, then `Preference()` `0x1028c780` | frame Dmin lowered to the roll's `fosDmin` |
 
 The result is the shift at object `+0x3a38` (`getShifts`): R, G, B in RPD
@@ -528,12 +523,33 @@ codes. The shift both balances colour and sets each frame's density.
 **FOS** (film-order analysis): the roll's film base is each channel's lowest
 frame Dmin, and the near-neutral samples of all frames give the film's grey
 axis (a closed-form 3×3 eigen solve in the opponent axes N = (R+G+B)/√3,
-GM = (2G−R−B)/√6, ILL = (B−R)/√2). With fewer than `mff` (4) frames each
-frame is balanced alone (`Sba()` mode 0, then `Preference`), as the OEM
-does. The OEM's FOS (`FUN_1023ff80`) loads the scan history only when
-`useHistory` is set; every shipped `.dpi` has it at 0. With `mff` frames or
-more it runs `SbaCalcFosResults` and then updates the history
-(`FUN_1023fd20`), which nothing reads back.
+GM = (2G−R−B)/√6, ILL = (B−R)/√2). Those samples are the ones near the roll's
+middle colour: the mean GM and ILL of the frames within 250 codes of the film
+base's colour, blended with the film base's. When 3 frames or fewer lie that
+near, `orderFpoUseExpandedSatLimit` (1 in every shipped `.dpi`) takes the mean
+over all frames instead, each weighted by its distance: `orderFpoMaxWeight`
+(100) up to `orderFpoLowSatLimit` (250), falling to `orderFpoMinWeight` (0) at
+`orderFpoHighSatLimit` (900). With the option off, or a total weight of 300 or
+less, the film base's colour stands alone. PSI 2.4 has the same code with the
+option off (its block holds 0 there).
+
+`SbaCalcFosResults` takes these from its third argument, the block `Sba()`
+gets: its only caller (`FUN_1023ff80`, at `0x1024087c`) passes the FOS object's
+`+0x40`, where the constructor put the first 0x26 bytes of what `FUN_10214e30`
+fills in. The host used to pass `fpo` alone (releases up to 1.4.1), so the
+option read 0, and the port copied that. It only matters on short rolls. Of 14
+real rolls (35–46 frames) none changes; cut into rolls of 4 frames 31 of 129
+change. On 7 of them, 5 of 42 rolls of 6 frames change, 1 of 30 of 8 frames and
+none of 21 of 12 frames. Where it does, the shifts move by 20–60 RPD codes a
+frame on average (largest channel; at most 178), and the SCP LUTs mostly change
+with them. The rendered 4-frame rolls change by a median of 4 levels in 8-bit
+(mean over the frame, at most 20), mostly from red towards blue.
+
+With fewer than `mff` (4) frames each frame is balanced alone (`Sba()` mode 0,
+then `Preference`), as the OEM does. The OEM's FOS (`FUN_1023ff80`) loads the
+scan history only when `useHistory` is set; every shipped `.dpi` has it at 0.
+With `mff` frames or more it runs `SbaCalcFosResults` and then updates the
+history (`FUN_1023fd20`), which nothing reads back.
 `dataPathItems/fos/fos-history-srcType-1.dpi` exists but is unused.
 
 **What the OEM feeds Ansel** (`FN_bKcdfsCorrections`, `0x10034a60`, once per

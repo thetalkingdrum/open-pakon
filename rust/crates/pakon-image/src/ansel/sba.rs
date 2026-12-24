@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use ndarray::{Array3, ArrayView3};
 
 use super::dpi::{first, num, read_dpi, Dpi};
-use super::fos::{self, Fos};
+use super::fos::{self, FarFrames, Fos};
 use super::pcode::Pcode;
 use super::scp::{self, ScpLuts, ScpParams};
 use super::{div_round, ftol, hue, opponent, opponent_f64, opponent_to_rgb, sfs, RT2, RT6};
@@ -123,6 +123,8 @@ pub(super) struct Film {
     /// Frames a FOS needs, and the most it takes.
     pub(super) min_frames: i16,
     pub(super) max_frames: i16,
+    /// FOS: count the frames far from the film base's colour (`orderFpoUseExpandedSatLimit`).
+    pub(super) far: Option<FarFrames>,
     /// Three weights the density model reads as features (per cent).
     pub(super) model: [i16; 3],
 }
@@ -154,6 +156,14 @@ impl Film {
             min_dmin: shorts("mindmin")?,
             min_frames: short("mff")?,
             max_frames: short("maxframestofos")?,
+            far: if short("orderfpouseexpandedsatlimit")? != 0 {
+                Some(FarFrames {
+                    sat: [short("orderfpolowsatlimit")?, short("orderfpohighsatlimit")?],
+                    weight: [short("orderfpominweight")?, short("orderfpomaxweight")?],
+                })
+            } else {
+                None
+            },
             model: [short("pcwf")?, short("ix_pcwf")?, short("nonflashadj")?],
         })
     }
@@ -496,7 +506,7 @@ impl Balance {
     /// The roll's grey axis from its frames.
     pub fn fos(&self, frames: &[Frame]) -> Result<Fos, String> {
         let [r, g, b, n, gm, ill] = self.aim;
-        fos::solve(frames, [r, g, b], [n, gm, ill], &self.pcode)
+        fos::solve(frames, [r, g, b], [n, gm, ill], self.film.far.as_ref(), &self.pcode)
     }
 
     /// Pass 2 on the roll's FOS, then Preference: the frame's RPD shift (R, G, B). Once per frame.

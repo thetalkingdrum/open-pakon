@@ -4,7 +4,7 @@
 
 use super::pcode::Pcode;
 use super::sba::{Frame, SAMPLES};
-use super::{ftol, opponent, opponent_f64};
+use super::{div_round, ftol, isqrt, opponent, opponent_f64};
 
 /// A roll's grey axis. Colours in the opponent space are relative to the film's aim unless said.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +18,31 @@ pub struct Fos {
     pub axis: [[i16; 2]; 2],
 }
 
+/// How much a frame counts towards the roll's middle colour when too few lie near the film base's
+/// (`orderFpo*` in the .dpi): by the distance of its mean colour, `weight[1]` (per cent) up to `sat[0]`,
+/// falling to `weight[0]` at `sat[1]`.
+#[derive(Clone, Copy)]
+pub(super) struct FarFrames {
+    pub(super) sat: [i16; 2],
+    pub(super) weight: [i16; 2],
+}
+
+impl FarFrames {
+    /// `FUN_1028f1b0`.
+    fn weight(&self, distance: i32) -> i32 {
+        let ([low, high], [least, most]) = (self.sat.map(i32::from), self.weight.map(i32::from));
+        if distance <= low {
+            most
+        } else if distance >= high {
+            least
+        } else {
+            // The 100 is the DLL's own: it takes `most` to be 100.
+            let v = (most - least) * distance + (least * low - high) * 100;
+            div_round(-v * 1000, (high - low) * 1000)
+        }
+    }
+}
+
 impl Fos {
     /// The axis as the DLL's words 9..=12.
     pub fn axis_words(&self) -> [i16; 4] {
@@ -26,8 +51,9 @@ impl Fos {
     }
 }
 
-/// `aim`: the film's aim in R, G, B, `aim_opponent` in N, GM, ILL.
-pub(super) fn solve(frames: &[Frame], aim: [i32; 3], aim_opponent: [i32; 3], pcode: &Pcode) -> Result<Fos, String> {
+/// `aim`: the film's aim in R, G, B, `aim_opponent` in N, GM, ILL; `far`: count frames far from the film
+/// base's colour where too few are near it.
+pub(super) fn solve(frames: &[Frame], aim: [i32; 3], aim_opponent: [i32; 3], far: Option<&FarFrames>, pcode: &Pcode) -> Result<Fos, String> {
     let first = frames.first().ok_or("FOS without frames")?;
     let dmin = frames.iter().fold(first.work.dmin, |a, f| std::array::from_fn(|c| a[c].min(f.work.dmin[c])));
     let [_, gm, ill] = opponent(
@@ -35,7 +61,7 @@ pub(super) fn solve(frames: &[Frame], aim: [i32; 3], aim_opponent: [i32; 3], pco
         (dmin[1] as i32 - aim[1]) as i16 as i32,
         (dmin[2] as i32 - aim[2]) as i16 as i32,
     );
-    let centre = centre(frames, [gm, ill], pcode)?;
+    let centre = centre(frames, [gm, ill], far, pcode)?;
     let mut fos = Fos {
         centre: std::array::from_fn(|c| (aim_opponent[1 + c] as i16).wrapping_add(centre[c] as i16)),
         dmin,
@@ -92,25 +118,38 @@ pub(super) fn solve(frames: &[Frame], aim: [i32; 3], aim_opponent: [i32; 3], pco
 }
 
 /// The roll's middle colour, GM and ILL (`FUN_1028f250`): the mean over its frames, blended with the film
-/// base's; the film base's alone when too few frames lie near it.
-fn centre(frames: &[Frame], base: [i32; 2], pcode: &Pcode) -> Result<[i32; 2], String> {
+/// base's. When too few frames lie near that: the mean weighted by distance if the film asks for it
+/// (`far`) and enough frames carry weight, else the film base's alone.
+fn centre(frames: &[Frame], base: [i32; 2], far: Option<&FarFrames>, pcode: &Pcode) -> Result<[i32; 2], String> {
     let near = pcode.param(0x1D)?.pow(2);
     let least_textured = pcode.param(0x14)?;
     let (mut n, mut sum) = (0, [0i32; 2]);
+    let (mut weight, mut weighted) = (0i32, [0i32; 2]);
     for f in frames {
         let mean = f.work.mean();
+        let m = f.work.textured_mean(least_textured).unwrap_or(mean);
         let (gm, ill) = (mean[0] - base[0], mean[1] - base[1]);
-        if gm * gm + ill * ill < near {
-            let m = f.work.textured_mean(least_textured).unwrap_or(mean);
+        let d2 = gm * gm + ill * ill;
+        if d2 < near {
             sum = [sum[0] + m[0], sum[1] + m[1]];
             n += 1;
         }
+        if let Some(far) = far {
+            let w = far.weight(isqrt(d2));
+            weighted = [weighted[0].wrapping_add(m[0] * w), weighted[1].wrapping_add(m[1] * w)];
+            weight += w;
+        }
     }
-    if n <= pcode.param(0x24)? {
+    let least = pcode.param(0x24)?;
+    let mean = if n > least {
+        sum.map(|s| s / n)
+    } else if weight > least * 100 {
+        weighted.map(|s| div_round(s.wrapping_mul(1000), weight * 1000))
+    } else {
         return Ok(base);
-    }
+    };
     let share = [pcode.param(0x1B)?, pcode.param(0x1C)?];
-    Ok(std::array::from_fn(|c| ((1000 - share[c]) * base[c] + share[c] * (sum[c] / n)) / 1000))
+    Ok(std::array::from_fn(|c| ((1000 - share[c]) * base[c] + share[c] * mean[c]) / 1000))
 }
 
 /// The unit eigenvector (R, G, B; R not negative) of the largest eigenvalue of a scatter matrix: `d` its
