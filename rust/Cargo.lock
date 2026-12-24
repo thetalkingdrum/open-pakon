@@ -2635,7 +2635,6 @@ dependencies = [
  "ndarray",
  "ndarray-npy",
  "pakon-image",
- "pakon-oem",
  "pakon-proto",
  "pakon-sidecar",
  "rayon",

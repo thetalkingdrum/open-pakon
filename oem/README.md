@@ -2,15 +2,14 @@
 
 Files from the original Kodak/Pakon F-X35 Windows software (`F-X35 COM SERVER`
 in the `fx35install` package) that the colour pipeline and its tests use. They
-are run or read as-is; nothing here is modified. The app runs only
-`DMLDICELib.dll`; the two `PakonIMAu.dll` are the reference the Rust ports in
-`rust/crates/pakon-image/src/ansel/` are tested against
-(`rust/crates/pakon-oem/tests/native.rs`).
+are run or read as-is; nothing here is modified. The app runs none of the DLLs:
+they are the reference its Rust ports (`rust/crates/pakon-image/src/dice.rs`
+and `src/ansel/`) are tested against (`rust/crates/pakon-oem/tests/`).
 
 | File | What it is | Used for |
 |---|---|---|
 | `PakonIMAu.dll` | The OEM colour engine (Kodak Ansel), 32-bit x86 | Tests only: its scene balance, flesh and AutoTone analyses run under emulation (`rust/crates/pakon-oem/src/`) against the Rust ports |
-| `DMLDICELib.dll` | Applied Science Fiction Digital ICE Library (DML version) 1.0, 32-bit x86 | Dust and scratch removal for colour negative, run under emulation (`rust/crates/pakon-oem/src/dice.rs`) |
+| `DMLDICELib.dll` | Applied Science Fiction Digital ICE Library (DML version) 1.0, 32-bit x86 | Tests only: its dust and scratch removal runs under emulation (`rust/crates/pakon-oem/src/dice.rs`) against the Rust port (`rust/crates/pakon-image/src/dice.rs`) |
 | `ansel/sba/SbaDPI/sba-CN-default.dpi` | SBA parameters for colour negative | Parameter block for SBA/FOS |
 | `ansel/sba/SbaDPI/sba-CN-default-*.dpi` | Film-specific variants, chosen by DX product/generation code | Same, when the film's DX code is known |
 | `ansel/sba/SbaDPI/sba.map` | Selects the `.dpi` by source type and DX code | DPI selection |

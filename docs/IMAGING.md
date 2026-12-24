@@ -25,7 +25,7 @@ F-135+ stream facts come from serial 16402 (captures) and serial 138
 | Flat field | `black + (raw − dark) × gain` per column, from the calibration line | `flat.rs`; tables written by `pakon-scan/src/calib.rs` |
 | IR plane | the IR block, flat-fielded against the open-gate IR | `ice.rs` (`ir_plane`) |
 | Framing | the OEM picture grid (`FN_iFramePictures`) | `framing.rs` (`frame_grid`) |
-| Dust removal | OEM Digital ICE under Unicorn, else the native port | `pakon-oem/src/dice.rs`, `pakon-image/src/ice.rs` |
+| Dust removal | the OEM's Digital ICE, ported from `DMLDICELib.dll` (or our own, `PAKON_OEM_DICE=0`) | `dice.rs`, `ice.rs` |
 | Colour | density LUT → per-unit NegMatrix → 12-bit RPD → `rpd.pf` → sRGB | `colour.rs` (`render_oem`); slides `slide.rs` (`render_slide`) |
 | Balance | Ansel SBA + FOS, ported from `PakonIMAu.dll`, else a roll balance | `pakon-image/src/ansel/` (`sba.rs`, `fos.rs`, `scp.rs`, `pcode.rs`), `balance.rs` (`roll_balance`) |
 | Adjustments | the OEM `PIColorAdjustPlanar` arithmetic, saturation / B&W tone profiles | `colour.rs`, `adjust.rs` |
@@ -1416,7 +1416,7 @@ black, times a per-column gain so the calibration's open-gate IR reads 0.9
 B&W: ~1.2×) the duty ratio is taken out. It is stored with the ribbon as
 16-bit. Raws without an IR block (silver B&W) cannot be cleaned.
 
-### OEM Digital ICE under emulation [C]
+### OEM Digital ICE [C]
 
 `DMLDICELib.dll` is Applied Science Fiction's "Digital ICE Library (DML
 version)" 1.0.0.0. It links the MSVC runtime statically and imports only
@@ -1428,22 +1428,50 @@ has IR, before the density LUT: `Process(handle, dynamic {0x30, planes,
 width, height, 300, negative = (film type ≠ 2), 0, 0, 0, width − 1, height −
 1, 0})`. Errors −1…−9 map to `EC_DICE_*`.
 
-`pakon-oem/src/dice.rs` runs it in Unicorn the same way: the planes go in as
-14-bit R, G, B, IR back to back, `(raw − 300) / 4`; only the pixels DICE
-changes are taken back into the 16-bit frame (`v × 4 + 300`). Every import is
-a stdcall stub, the runtime's `DllMain` runs first, `fs:[0]` points at a
-thread block, and the DLL's worker threads run on the spot when
-`WaitForSingleObject` waits for them. One emulator per export thread
-(`with_thread_dice`). `PAKON_OEM_DICE=0` (or a missing DLL;
-`PAKON_DICE_DLL` points elsewhere) falls back to the native port.
+`pakon-image/src/dice.rs` is a port of it, bit for bit: the planes go in as
+14-bit R, G, B, IR, `(raw − 300) / 4` (the IR plane `/ 4`); only the pixels
+DICE changes are taken back into the 16-bit frame (`v × 4 + 300`).
+`pakon-oem/tests/dice_native.rs` compares all four planes with the DLL under
+emulation. How it works, on logarithms scaled so that 14 bits stay 14 bits:
 
-Measured against the native port on the same frames: with dust added to a
-real frame, DICE left 766 of 8586 defect pixels (native 1084); on a clean
-roll DICE changed 0.00–0.01% of pixels where the native port changed
+1. **The dyes' leak** (`FUN_10001550`): from 8 × 8 blocks (every fourth pixel
+   each way in pictures of a million pixels and more), the contrast of each
+   4 × 4 quarter against its block in the infrared by that in red, −0.125 to
+   0.425 taken, weighted by red's contrast and the brightness: the share `a`
+   of red's picture in the infrared. Also the infrared of clean film `m`, the
+   mean weighted by the square of the infrared.
+2. **Dust** is a pixel whose infrared, freed of the leak
+   (`(log IR − a log R) / (1 − a)`), is below `m` by more than a threshold.
+   There are two: `a` over 3.5 % (colour negative's dyes) takes what blocks
+   14 % (`log 1.1646`); otherwise 2 % (`log 1.02`).
+3. **Rebuilding**: a neighbour weighs 1 near `m`, falling to 0 at 60 % of
+   clean film, kept within 0.02 and 0.99 (1.0 in pictures up to 1999 wide,
+   which take other code). Within two pixels of the edge: the weighted mean of
+   the 3 × 3. Inside: the weighted mean of the 5 × 5 without its corners, plus
+   the detail of the 3 × 3 against that and of the pixel against the 3 × 3,
+   less what of it the infrared shows too (the dust's). Then what the dust
+   took is added back: how far the mean infrared is below `m`, times 0.8, or
+   with the 2 % threshold 1.3 (2.3 for the faintest). The infrared is rewritten
+   to match, and later pixels build on the result, so the order (row by row)
+   matters.
+
+**Settings.** The DLL has none for strength: `DMLDICEBegin` refuses any static
+values but these (bit depth may also be 12), and `DMLDICEProcess` takes only
+the picture, an optional region, and the negative flag, which it ignores. The
+two thresholds are the only levels, chosen by the picture. What the OEM
+software can set outside the DLL is `IrCrossTalkFactor`
+([SLIDE_ICE.md](SLIDE_ICE.md)), which changes the infrared DICE gets.
+Measured on two rolls (4 frames each): leak 0.5–0.8 %, so the 2 % threshold,
+1.6–3.4 % rebuilt; and leak 4.0–4.2 %, so 14 %, 0.05–0.13 % rebuilt.
+
+`PAKON_OEM_DICE=0` takes our own dust removal (`ice.rs`) instead.
+
+Measured against our own on the same frames: with dust added to a
+real frame, DICE left 766 of 8586 defect pixels (ours 1084); on a clean
+roll DICE changed 0.00–0.01% of pixels where ours changed
 0.13–0.25%, softening foliage.
 
-**Slides** get dust removal as colour negative does, with DICE's negative
-flag (dynamic `+0x14`) off as `TLB.dll` sets it for film type 2. On five
+**Slides** get dust removal as colour negative does. On five
 E-6 rolls (four on the base F-135, one on the F-135+) it rebuilds 0.1–1% of
 each frame, the dust. One base F-135 roll rebuilds 9–22%: its blown
 highlights, where the IR plane falls ~7%, lose their grain. The cause is
@@ -1603,20 +1631,19 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | slide (exact density, `ColRevLut1`, `romm.pf`, gaps, flare) | bit-exact |
 | framing, all formats, both polarities | exact |
 | saturation / tone tables, slide adjustments | bit-exact |
-| IR plane, native ICE | bit-exact |
-| OEM DICE under Unicorn | bit-exact |
+| IR plane, our own ICE | bit-exact |
+| Digital ICE against the DLL | bit-exact (`pakon-oem/tests/dice_native.rs`) |
 | Ansel analyses (SBA, FOS, SCP, flesh, CNA, DRA, ContrastAdjust) and KCDFS against the DLLs | bit-exact (`pakon-oem/tests/native.rs`) |
 | fallback `invert_c41` | bit-exact |
 | fallback `render_jpeg` | mean 0.43 codes (see above) |
 | prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF bit-identical |
 
 Measured speed (Apple M4 Pro): decode of a whole 1.9 GB roll 2.0 s; OEM
-render 38 ms per Base 16 frame; native ICE 0.7 s and OEM DICE 1.9 s per
-frame; SBA roll stage 0.3 s; a 36-frame roll prescans in 8.7 s and exports
-in 32 s. Memory per frame being exported: ~0.35 GB without dust removal,
-0.48 GB (full frame) to 0.68 GB (panorama) with DICE; frames run at once up
-to the core count while each fits in half the RAM (`workers_for`, budget
-0.5 / 0.75 GB; `PAKON_EXPORT_THREADS` overrides).
+render 38 ms per Base 16 frame; our own ICE 0.7 s per frame; SBA roll stage
+0.3 s; a 36-frame roll prescans in 8.7 s and exported in 32 s, with Digital ICE
+still emulated at 1.9 s per frame. The port takes 0.13–0.25 s per frame (6-core
+Intel Core i7-8700B). Memory and frames at once: TECHNICAL.md, "Memory and the
+export worker rule".
 
 ## Environment switches
 
@@ -1635,7 +1662,7 @@ to the core count while each fits in half the RAM (`workers_for`, budget
 | `PAKON_OEM_PFD=0` | with CNA on: high-aggressiveness frames through Citras instead of PFD |
 | `PAKON_OEM_FALLOFF=0` | no OEM lens falloff (PSI 3) |
 | `PAKON_PSI3_EBP=1` | PSI 2.4's EBP stages on PSI 3's colour render (an experiment; PSI 3 has no EBP for negatives) |
-| `PAKON_OEM_DICE=0`, `PAKON_DICE_DLL` | native dust removal / another DICE DLL |
+| `PAKON_OEM_DICE=0` | our own dust removal instead of the OEM's Digital ICE |
 | `PAKON_EXPORT_THREADS` | frames exported at once |
 
 ## Open questions
@@ -1658,9 +1685,6 @@ to the core count while each fits in half the RAM (`workers_for`, budget
   captures; whether its firmware already line-aligns.
 - **Line-start IR dark tail**: cause unknown (a dark scan would tell).
 - **`FN_bFindTmax` window**: its length, and the inputs to its start row.
-- **The emulator's licence**: Unicorn is GPL-2.0 and is linked into the
-  AGPL-3.0 app; options are a separate GPL-2.0 helper process, a linking
-  exception, or a build without the OEM path.
 
 ## Provenance
 
@@ -1668,9 +1692,9 @@ The OEM facts come from reverse engineering the original Kodak/Pakon
 Windows software for interoperability: Ghidra decompilation of `TLB.dll`
 (the F-135 engine), `TLA.dll` / `TLC.dll` and `PakonIMAu.dll`, and
 inspection of `Config/ColorCorrection/` and the Ansel data. No Kodak code is
-reproduced. The OEM binary the pipeline runs (`DMLDICELib.dll`), those the
-tests check the ports against (`PakonIMAu.dll`, and PSI 2.4's under
-`oem/psi24/`) and their data are committed unmodified under `oem/`; the
+reproduced. The OEM binaries the tests check the ports against
+(`DMLDICELib.dll`, `PakonIMAu.dll`, and PSI 2.4's under `oem/psi24/`) and
+their data are committed unmodified under `oem/`; the
 ICC profiles and ColNeg data under `profiles/`. The profiles, the Ansel data
 and `PakonIMAu.dll` are © Eastman Kodak Company; `DMLDICELib.dll` is Applied
 Science Fiction's.

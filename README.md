@@ -222,9 +222,10 @@ pakon stands on other people's work:
   colour engine `PakonIMAu.dll` (PSI 3.x, and PSI 2.4's build for the
   PSI 2.4 engine) was ported to Rust in part, with the original kept as the
   reference for the tests; its scene-balance and KCDFS data, the DX
-  product-code table and the Digital ICE library `DMLDICELib.dll` (Applied
-  Science Fiction) are used as-is (`oem/`), as are the colour profiles in
+  product-code table are used as-is (`oem/`), as are the colour profiles in
   `profiles/` (© Eastman Kodak Company).
+- **Applied Science Fiction**: Digital ICE. Its library `DMLDICELib.dll` was
+  ported to Rust too, with the original kept as the reference for the tests.
 - **Software**: [Rust](https://www.rust-lang.org) and its crates, among
   them [nusb](https://github.com/kevinmehall/nusb) (USB),
   [axum](https://github.com/tokio-rs/axum) and
@@ -235,8 +236,8 @@ pakon stands on other people's work:
   [rayon](https://github.com/rayon-rs/rayon) (the image pipeline),
   [image](https://github.com/image-rs/image) and
   [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder);
-  [Unicorn](https://www.unicorn-engine.org) (to run the OEM Digital
-  ICE, and to test the ports of the colour engine), [LittleCMS](https://www.littlecms.com) (the `rpd.pf`
+  [Unicorn](https://www.unicorn-engine.org) (to test the ports of the OEM
+  code against the original), [LittleCMS](https://www.littlecms.com) (the `rpd.pf`
   and `romm.pf` tables were computed with it),
   [NSIS](https://nsis.sourceforge.io) and [MinGW-w64](https://www.mingw-w64.org)
   (the Windows installer and tools), [libwdi](https://github.com/pbatard/libwdi)

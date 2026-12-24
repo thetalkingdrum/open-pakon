@@ -21,8 +21,9 @@ From `re/out/tlb_all.c` (TLB.dll, the F-135 / F-135+ engine):
 - **The DICE call is the same for every film type.** `DMLDICEProcess` gets
   14-bit R, G, B, IR planes, black 300, before the density LUT; the only
   slide difference is the dynamic struct's negative flag (`+0x14`), set to
-  `film type != 2`, i.e. off for slides. Our export now passes it the same
-  way (it used to pass `true` for every film).
+  `film type != 2`, i.e. off for slides. The DLL checks the flag and then
+  ignores it: the output is the same either way (2026-12-24, 128 made-up
+  pictures and 12 crops of two real rolls), so our port does not have it.
 - **Red-to-IR cross-talk correction, base F-135 only.** The per-line
   fixed-pattern correction (`FUN_100246d0`, MMX) ends each line with
   `IR = IR_corrected − R_corrected × (0x10000 / IrCrossTalkFactor) >> 16`,
@@ -56,8 +57,7 @@ off; "rebuilt" is the share of each frame's pixels DICE changed.
 | slide-test/strip2.raw | 2026-10-14 | 0.51–0.98% | dust |
 | 000025 (**F-135+**, serial 138) | 2026-11-21 | 0.46–0.77% | dust, hairs and a scratch; native port 0.32–0.53%; grain unchanged at 1:1 |
 
-On 000011 the negative flag made no difference (identical numbers with it on
-and off); it was not compared on the other rolls.
+The negative flag makes no difference (see above).
 
 On 000012 the rebuilt pixels are almost all in large blown-out areas, where
 the slide is nearly clear film (frame 2: 89% of pixels brighter than
@@ -77,6 +77,15 @@ our units (50.7k → 46.6k, 62.2k → 58.3k). On 000012 the OEM correction
 makes the fall worse (43.5k → 37.9k). 000012's fall is not a
 fixed red-to-IR leak (000011, scanned minutes earlier with identical
 calibration, goes the other way) and is not explained yet.
+
+**Why DICE is so sensitive here** (from the port, 2026-12-24): it measures how
+much of the red picture leaks into the infrared, and picks its threshold by
+that ([IMAGING.md](IMAGING.md), "Digital ICE"). Above 3.5 % it only takes
+what blocks 14 % of the infrared as dust; below, 2 %. A slide's infrared that
+falls 7 % with brightness has a small or negative leak by that measure, gets
+the 2 % threshold, and its bright areas are "dust". 000012's own leak has not
+been measured. This also gives a fix to try: the 14 % threshold, or one
+between, for slides.
 
 ## Tried and dropped
 
@@ -104,5 +113,5 @@ describe the effect.
    correction. It applies to every film type on that model, so it changes
    colour negatives too, which work well today: ship it only with
    before/after numbers on negative rolls.
-4. Slides are enabled (2026-11-21) with the negative flag off. If a fix
+4. Slides are enabled (2026-11-21). If a fix
    for 000012 lands, re-measure all five rolls with `examples/ice_exp.rs`.

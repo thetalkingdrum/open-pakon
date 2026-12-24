@@ -17,8 +17,8 @@
 # packaging/release.env. They go into /opt/pakon/release.env with
 # PAKON_VERSION, which the app reads; without them it never sends any.
 #
-# Needs on Debian/Ubuntu: cargo (rustup), build-essential cmake pkg-config
-# libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev dpkg-dev. Without them (or on a Mac) it
+# Needs on Debian/Ubuntu: cargo (rustup), build-essential pkg-config
+# libgtk-3-dev libwebkit2gtk-4.1-dev dpkg-dev. Without them (or on a Mac) it
 # builds in Docker from the Dockerfile here, for PAKON_DEB_ARCH (default:
 # this machine's; the other one runs emulated, much slower), with
 # PAKON_UBUNTU_MIRROR in place of archive.ubuntu.com if that is out of reach.

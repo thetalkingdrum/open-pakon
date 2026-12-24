@@ -5,7 +5,7 @@
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
 //! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
-//! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_EXPORT_THREADS
+//! PAKON_SBA_DMIN, PAKON_OEM_DICE, PAKON_EXPORT_THREADS
 //! ([`Env::from_env`]).
 
 use std::collections::HashMap;
@@ -21,8 +21,7 @@ use pakon_image::decode::Layout;
 use pakon_image::film::{Film, ProdTable};
 use pakon_image::framing::{self, Format};
 use pakon_image::output::{self, Picture16};
-use pakon_image::{adjust, balance, fallback, film, ice, ribbon, slide};
-use pakon_oem::dice;
+use pakon_image::{adjust, balance, dice, fallback, film, ice, ribbon, slide};
 use serde::{Deserialize, Serialize};
 
 mod engine;
@@ -148,29 +147,16 @@ pub fn with_sharpen(adj: Option<Adjust>, amount: i32) -> Option<Adjust> {
 
 /// Target short-axis (frame height) of the preview.
 const PREVIEW_H: f64 = 500.0;
-/// Memory budget per frame being exported, without / with dust removal.
-/// Measured on a 36-frame Base 16 roll with Digital ICE and sharpening, 6
-/// frames at once: 0.48 GB a full frame, 0.68 GB a panorama crop (the
-/// largest), 0.35 GB without ICE; upper bounds, as they include the cached
-/// ribbon being paged in. (The Python app budgets 0.5 / 1.5 GB.)
-const FRAME_RAM: [f64; 2] = [0.5 * (1u64 << 30) as f64, 0.75 * (1u64 << 30) as f64];
-/// On Windows, Unicorn's guest heap + TCG code cache count against the OS commit
-/// charge up front rather than demand-paging lazily, so ICE workers budget 1.0 GB
-/// each and may drop to 1 worker on low-RAM machines.
-const FRAME_RAM_WINDOWS: [f64; 2] = [0.5 * (1u64 << 30) as f64, 1.0 * (1u64 << 30) as f64];
+/// Memory budget per frame being exported. Measured on 16 Base 16 frames, 4 at once: 1.5 GB in all with
+/// Digital ICE, 1.4 GB without, the ribbon being paged in included.
+const FRAME_RAM: f64 = 0.5 * (1u64 << 30) as f64;
 
 /// Frames exported at once with `ram` bytes of physical memory and `cpus`
 /// cores: as many as there are cores, while each frame's budget fits in
-/// half the memory; at least 2 (or 1 on low-RAM Windows with ICE).
-fn workers_for(ram: u64, ice: bool, cpus: usize) -> usize {
-    workers_for_platform(ram, ice, cpus, cfg!(windows))
-}
-
-fn workers_for_platform(ram: u64, ice: bool, cpus: usize, windows: bool) -> usize {
-    let budget = if windows { FRAME_RAM_WINDOWS } else { FRAME_RAM };
-    let fit = (ram as f64 / 2.0 / budget[ice as usize]).floor() as usize;
-    let floor = if windows && ice { 1 } else { 2 };
-    fit.min(cpus).max(floor).min(cpus.max(1))
+/// half the memory; at least 2.
+fn workers_for(ram: u64, cpus: usize) -> usize {
+    let fit = (ram as f64 / 2.0 / FRAME_RAM).floor() as usize;
+    fit.min(cpus).max(2).min(cpus.max(1))
 }
 
 /// Where things are and which optional stages run.
@@ -211,10 +197,10 @@ pub struct Env {
     pub flesh: bool,
     /// The OEM NRA noise reduction on the RPD picture (PSI 3; on, `PAKON_OEM_NRA=0` turns it off).
     pub nra: bool,
+    /// The OEM's Digital ICE where the scan has infrared (on, `PAKON_OEM_DICE=0` takes our own dust removal).
     pub dice: bool,
-    pub dice_dll: PathBuf,
     pub export_threads: Option<usize>,
-    /// Low-memory mode: keeps RAM usage low on lower-spec machines (1 ICE worker / 2 non-ICE,
+    /// Low-memory mode: keeps RAM usage low on lower-spec machines (2 frames exported at once,
     /// serial analysis VMs, and 1 cached Adjust RPD field instead of scaling with total RAM).
     pub low_memory: bool,
     /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
@@ -357,7 +343,6 @@ impl Env {
             flesh: var("PAKON_OEM_FLESH").as_deref() != Some("0"),
             nra: var("PAKON_OEM_NRA").as_deref() != Some("0"),
             dice: var("PAKON_OEM_DICE").as_deref() != Some("0"),
-            dice_dll: dice::default_dll(repo),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             low_memory: var("PAKON_LOW_MEMORY").as_deref() == Some("1"),
             generic_matrix: false,
@@ -391,11 +376,6 @@ impl Env {
     /// PSI 2.4 KCDFS scene balance can run: SBA on, and its parameters (`oem/psi24/KCDFS`) exist.
     pub fn kcdfs_on(&self) -> bool {
         self.sba && kcdfs::kcdfs_dir(&self.repo).is_dir()
-    }
-
-    /// The OEM Digital ICE can run.
-    pub fn dice_on(&self) -> bool {
-        self.dice && self.dice_dll.is_file()
     }
 
     /// (NegMatrix, LUT, rpd.pf table) for the OEM colour path, or None
@@ -460,17 +440,17 @@ impl Env {
 
     /// Frames exported at once: one per core, as many as fit in half the
     /// physical memory ([`workers_for`]); PAKON_EXPORT_THREADS overrides it,
-    /// and [`Self::low_memory`] caps to 1 (ICE) / 2 (no ICE).
-    pub fn export_workers(&self, ice: bool) -> usize {
+    /// and [`Self::low_memory`] caps to 2.
+    pub fn export_workers(&self) -> usize {
         if let Some(n) = self.export_threads {
             return n;
         }
         if self.low_memory {
-            return if ice { 1 } else { 2 };
+            return 2;
         }
         match total_ram() {
             None => 2,
-            Some(ram) => workers_for(ram, ice, std::thread::available_parallelism().map_or(2, |n| n.get())),
+            Some(ram) => workers_for(ram, std::thread::available_parallelism().map_or(2, |n| n.get())),
         }
     }
 
@@ -1727,35 +1707,26 @@ pub fn export_frames_with<T: Send>(
         vec![]
     };
     let dpi = ice::pakon_dpi(rgb.len_of(Axis(1)));
-    let use_dice = ir_rib.is_some() && env.dice_on();
 
     // OEM scene balance of the confirmed frames against the whole roll.
     let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
     let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
 
     // frame `i` with its dust removed (when there is an IR plane), None without.
-    // When `use_dice`, the caller supplies its worker-local owned `Dice` VM so it drops cleanly on exit.
-    let clean = |i: usize, part: ArrayView3<u16>, dice_vm: &mut Option<dice::Dice>| -> Result<Option<Array3<u16>>, String> {
-        let Some(ir_rib) = &ir_rib else { return Ok(None) };
+    let clean = |i: usize, part: ArrayView3<u16>| -> Option<Array3<u16>> {
+        let ir_rib = ir_rib.as_ref()?;
         let (a, b) = frame_rows[i];
         let ir = ir_rib.slice(s![a..b, ..]);
-        let (out, mask) = if use_dice {
-            if dice_vm.is_none() {
-                *dice_vm = Some(dice::Dice::new(&env.dice_dll)?);
-            }
-            dice::clean_frame(dice_vm.as_mut().unwrap(), part, ir, req.film != FilmKind::Slide)?
-        } else {
-            ice::clean_frame(part, ir, &ir_noise, dpi)
-        };
+        let (out, mask) = if env.dice { dice::clean_frame(part, ir) } else { ice::clean_frame(part, ir, &ir_noise, dpi) };
         let pct = 100.0 * mask.iter().filter(|&&m| m).count() as f64 / mask.len().max(1) as f64;
-        eprintln!("ICE frame {} ({}): {pct:.2}% rebuilt", i + 1, if use_dice { "OEM" } else { "ours" });
-        Ok(Some(out))
+        eprintln!("ICE frame {} ({}): {pct:.2}% rebuilt", i + 1, if env.dice { "OEM" } else { "ours" });
+        Some(out)
     };
 
-    let render = |i: usize, dice_vm: &mut Option<dice::Dice>| -> Result<T, String> {
+    let render = |i: usize| -> Result<T, String> {
         let orient = req.orient.as_ref().and_then(|o| o.get(i).copied()).unwrap_or_default();
         // one copy of the frame: turned straight from the ribbon (or from the cleaned frame)
-        let part = match clean(i, crops[i], dice_vm)? {
+        let part = match clean(i, crops[i]) {
             Some(cleaned) => orient.apply(cleaned.view(), base_k).as_standard_layout().into_owned(),
             None => orient.apply(crops[i], base_k).as_standard_layout().into_owned(),
         };
@@ -1772,31 +1743,26 @@ pub fn export_frames_with<T: Send>(
     };
 
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let workers = n.min(cpus).min(env.export_workers(ir_rib.is_some())).max(1);
+    let workers = n.min(cpus).min(env.export_workers()).max(1);
     let what = if ir_rib.is_some() { " (removing dust)" } else { "" };
     emit(progress, &format!("Exporting {n} frames{what}"), 0.0);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<Result<T, String>> = {
-        // Each scoped worker owns its `Dice` VM as a local variable so every Unicorn instance
-        // is guaranteed to drop before `export_frames_with` returns.
-        // Without DICE, inner image ops already use Rayon, so cap in-flight frames to <= 4 to limit RAM.
-        let in_flight = if use_dice { workers } else { workers.min(4) }.max(1);
+        // The image steps already use every core, so more than 4 frames at once would only take memory.
+        let in_flight = workers.min(4);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<Result<T, String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|s| {
             for _ in 0..in_flight {
-                s.spawn(|| {
-                    let mut dice_vm: Option<dice::Dice> = None;
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        let r = render(i, &mut dice_vm);
-                        *lock(&slots[i]) = Some(r);
-                        let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
                     }
+                    let r = render(i);
+                    *lock(&slots[i]) = Some(r);
+                    let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
                 });
             }
         });
@@ -2334,27 +2300,13 @@ mod tests {
     #[test]
     fn frames_at_once_by_memory() {
         let gb = |n: u64| n << 30;
-        // (RAM, cores, without ICE, with ICE) on Unix
-        for (ram, cpus, plain, ice) in [(4, 8, 4, 2), (8, 8, 8, 5), (16, 10, 10, 10), (48, 14, 14, 14), (8, 4, 4, 4), (2, 8, 2, 2)] {
-            assert_eq!(
-                (workers_for_platform(gb(ram), false, cpus, false), workers_for_platform(gb(ram), true, cpus, false)),
-                (plain, ice),
-                "unix {ram} GB, {cpus} cores"
-            );
-        }
-        // Windows: higher per-worker ICE commit budget (1.0 GB) and floor of 1 for low-RAM ICE
-        for (ram, cpus, plain, ice) in [(2, 8, 2, 1), (4, 8, 4, 2), (8, 8, 8, 4), (16, 10, 10, 8), (32, 12, 12, 12)] {
-            assert_eq!(
-                (workers_for_platform(gb(ram), false, cpus, true), workers_for_platform(gb(ram), true, cpus, true)),
-                (plain, ice),
-                "windows {ram} GB, {cpus} cores"
-            );
+        for (ram, cpus, want) in [(2, 8, 2), (4, 8, 4), (8, 8, 8), (8, 4, 4), (16, 10, 10), (48, 14, 14), (8, 1, 1)] {
+            assert_eq!(workers_for(gb(ram), cpus), want, "{ram} GB, {cpus} cores");
         }
         let mut env = Env::from_env(Path::new("."), None);
         env.export_threads = None;
         env.low_memory = true;
-        assert_eq!(env.export_workers(true), 1);
-        assert_eq!(env.export_workers(false), 2);
+        assert_eq!(env.export_workers(), 2);
     }
 
     #[test]
