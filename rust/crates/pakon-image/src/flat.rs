@@ -34,6 +34,12 @@ pub struct FlatJson {
     pub row_samples: Option<usize>,
     #[serde(default)]
     pub ir_lane: Option<bool>,
+    /// The resolution base (4, 8 or 16).
+    #[serde(default)]
+    pub base: Option<u32>,
+    /// The scanner's model, "F-135" or "F-135+" (scans made before 2026-12-24 have none).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl FlatJson {

@@ -1416,6 +1416,35 @@ black, times a per-column gain so the calibration's open-gate IR reads 0.9
 B&W: ~1.2×) the duty ratio is taken out. It is stored with the ribbon as
 16-bit. Raws without an IR block (silver B&W) cannot be cleaned.
 
+**Red in the infrared, base F-135** (`ice::take_out_red`, `red_in_ir` in
+`pakon-roll`): colour negatives scanned on the base F-135 get the OEM's
+`IR −= R / 10` before Digital ICE (`IrCrossTalkFactor`,
+[SLIDE_ICE.md](SLIDE_ICE.md)); the F-135+ gets none, as in the OEM.
+`PAKON_OEM_IR_CROSSTALK=0` turns it off, and our own dust removal never gets
+it. The model is the calibration record's `model`; scans made before
+2026-12-24 have none, and count as a base F-135 when an LED duty is above what
+the F-135+'s line period allows (597 at Base 16 + IR). A scan that shows
+neither is left alone.
+
+One strip of colour negative on both models (F-135+ serial 17157, 2026-11-25;
+F-135 serial 2233, 2026-12-18; 4 frames):
+
+| | F-135+ | F-135 | F-135 corrected |
+|---|---|---|---|
+| Infrared, brightest against darkest eighth of red | +0.8 to +1.5 % | +6.2 to +11.0 % | +0.6 to +3.8 % |
+| Leak DICE measures | 0.5–0.8 % | 4.0–4.2 % | 0.5–1.5 % |
+| Its threshold | 2 % | 14 % | 2 % |
+| Rebuilt | 1.6–3.4 % | 0.05–0.13 % | 1.2–2.7 % |
+
+Uncorrected, DICE took the picture for a strong leak and left hairs, scratches
+and small specks in. The correction would harm the F-135+ (−5 to −6 %). The
+base's infrared follows a power of red (`R^0.041`, rms 82 of 48000) far better
+than a line (rms 489): the film's dyes still absorb some of its infrared, so
+its LED is probably nearer visible red [INF]. The OEM's straight line is
+therefore only close: some picture stays in, and scattered single pixels in
+the negative's dark areas are rebuilt too. Our infrared's open gate reads 0.9 of
+full scale; the OEM's scale at this point is not checked.
+
 ### OEM Digital ICE [C]
 
 `DMLDICELib.dll` is Applied Science Fiction's "Digital ICE Library (DML
@@ -1460,9 +1489,8 @@ values but these (bit depth may also be 12), and `DMLDICEProcess` takes only
 the picture, an optional region, and the negative flag, which it ignores. The
 two thresholds are the only levels, chosen by the picture. What the OEM
 software can set outside the DLL is `IrCrossTalkFactor`
-([SLIDE_ICE.md](SLIDE_ICE.md)), which changes the infrared DICE gets.
-Measured on two rolls (4 frames each): leak 0.5–0.8 %, so the 2 % threshold,
-1.6–3.4 % rebuilt; and leak 4.0–4.2 %, so 14 %, 0.05–0.13 % rebuilt.
+([SLIDE_ICE.md](SLIDE_ICE.md)), which changes the infrared DICE gets, and so
+its threshold (above, "The IR plane").
 
 `PAKON_OEM_DICE=0` takes our own dust removal (`ice.rs`) instead.
 
@@ -1662,6 +1690,7 @@ export worker rule".
 | `PAKON_OEM_PFD=0` | with CNA on: high-aggressiveness frames through Citras instead of PFD |
 | `PAKON_OEM_FALLOFF=0` | no OEM lens falloff (PSI 3) |
 | `PAKON_PSI3_EBP=1` | PSI 2.4's EBP stages on PSI 3's colour render (an experiment; PSI 3 has no EBP for negatives) |
+| `PAKON_OEM_IR_CROSSTALK=0` | no red-to-infrared correction before Digital ICE (base F-135) |
 | `PAKON_OEM_DICE=0` | our own dust removal instead of the OEM's Digital ICE |
 | `PAKON_EXPORT_THREADS` | frames exported at once |
 

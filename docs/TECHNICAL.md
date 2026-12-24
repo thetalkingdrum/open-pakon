@@ -312,6 +312,7 @@ counts as unset.
 | `PAKON_OEM_CONTRAST=0` | with CNA on: skip ContrastAdjust's slope limits |
 | `PAKON_PSI3_EBP=1` | PSI 3: run PSI 2.4's EBP on the finished render (experiment) |
 | `PAKON_SBA_DMIN=0` | Don't give the scene balance the strip's measured film base |
+| `PAKON_OEM_IR_CROSSTALK=0` | No red-to-infrared correction for colour negatives scanned on the base F-135 |
 | `PAKON_OEM_DICE=0` | Use our own dust removal instead of the OEM's Digital ICE |
 | `PAKON_DICE_DLL=FILE` | Tests: another `DMLDICELib.dll` |
 | `PAKON_EXPORT_THREADS=N` | Frames exported at once (default: by cores and memory, see below) |
