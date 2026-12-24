@@ -1361,6 +1361,8 @@ with their shifts.
 - `SHIFTS="r,g,b;r,g,b;..."` replaces the real shifts (for example open-pakon's own KCDFS ones);
   `DSHIFT=r,g,b` adds a constant to every shift; `PSI24_HQ=1` as above.
 - The gated integration test `tests/psi24_ref.rs` runs the same frames against `PAKON_PSI24_REF=<1.look dir>`.
+- `tests/kcdfs_real.rs` runs the KCDFS port on the thumbnails given to the real DLL on Windows and wants its SCP LUTs and
+  shifts exactly (`PAKON_PSI24_KCDFS=<capture dir>`; one real roll of 25 frames, the shifts of 19 of them asked for).
 
 `psi24_tables <harness out dir> [<output dir>]`: reorders the CMM harness output into `cmm65.u16` and `cmm65_u8.u8`
 and checks them against the committed tables (exit 1 on a difference); with an output dir it also writes them there.
