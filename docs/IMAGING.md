@@ -537,13 +537,14 @@ option off (its block holds 0 there).
 gets: its only caller (`FUN_1023ff80`, at `0x1024087c`) passes the FOS object's
 `+0x40`, where the constructor put the first 0x26 bytes of what `FUN_10214e30`
 fills in. The host used to pass `fpo` alone (releases up to 1.4.1), so the
-option read 0, and the port copied that. It only matters on short rolls. Of 14
-real rolls (35–46 frames) none changes; cut into rolls of 4 frames 31 of 129
-change. On 7 of them, 5 of 42 rolls of 6 frames change, 1 of 30 of 8 frames and
-none of 21 of 12 frames. Where it does, the shifts move by 20–60 RPD codes a
-frame on average (largest channel; at most 178), and the SCP LUTs mostly change
-with them. The rendered 4-frame rolls change by a median of 4 levels in 8-bit
-(mean over the frame, at most 20), mostly from red towards blue.
+option read 0, and the port copied that. It matters on short rolls, and on
+longer ones whose frames nearly all have a strong cast. Of 14 real rolls (35–46
+frames) none changes; cut into rolls of 4 frames 31 of 129 change. On 7 of
+them, 5 of 42 rolls of 6 frames change, 1 of 30 of 8 frames and none of 21 of
+12 frames. Where it does, the shifts move by 20–60 RPD codes a frame on average
+(largest channel; at most 178), and the SCP LUTs mostly change with them. The
+rendered 4-frame rolls change by a median of 4 levels in 8-bit (mean over the
+frame, at most 20), mostly from red towards blue.
 
 With fewer than `mff` (4) frames each frame is balanced alone (`Sba()` mode 0,
 then `Preference`), as the OEM does. The OEM's FOS (`FUN_1023ff80`) loads the

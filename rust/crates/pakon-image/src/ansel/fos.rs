@@ -36,9 +36,9 @@ impl FarFrames {
         } else if distance >= high {
             least
         } else {
-            // The 100 is the DLL's own: it takes `most` to be 100.
+            // The DLL's formula, a straight line only between the shipped weights, 0 and 100.
             let v = (most - least) * distance + (least * low - high) * 100;
-            div_round(-v * 1000, (high - low) * 1000)
+            div_round(v.wrapping_mul(-1000), (high - low) * 1000)
         }
     }
 }

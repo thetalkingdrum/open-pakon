@@ -167,6 +167,74 @@ fn balance(fpu53: bool) {
     assert!(axes > 0);
 }
 
+/// FOS on rolls most of whose frames lie far from the film base's colour (4 moderate casts, 8 strong ones),
+/// which it weights by distance (`orderFpo*` in the .dpi).
+#[test]
+fn far_frames_match_the_dll() {
+    far_frames(true);
+}
+
+#[test]
+fn far_frames_match_the_dll_extended() {
+    far_frames(false);
+}
+
+fn far_frames(fpu53: bool) {
+    let (repo, dll) = (repo(), sba::default_dll(&repo()));
+    let dir = sba::sba_dir(&repo);
+    let scp = sba::ScpParams::read(&sba::scp_dpi(&dir)).unwrap();
+    // The default film as shipped, without the option, and with other weights.
+    let tmp = std::env::temp_dir().join(format!("pakon-far-frames-{}-{fpu53}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let text: String = std::fs::read(dir.join("SbaDPI").join(FILMS[0])).unwrap().iter().map(|&b| b as char).collect();
+    let films: Vec<String> = ["", "orderFpoUseExpandedSatLimit = 0", "orderFpoMaxWeight = 200", "orderFpoMinWeight = 30"]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let p = tmp.join(format!("{i}.dpi"));
+            std::fs::write(&p, format!("{text}\n{line}\n")).unwrap(); // the last of equal keys counts
+            p.to_str().unwrap().to_string()
+        })
+        .collect();
+    let mut reached = [0; 4];
+    for seed in 0..8 {
+        let mut r = Rng(seed ^ 0xFA2);
+        let lean: [f64; 3] = std::array::from_fn(|_| r.range(-1.0, 1.0));
+        let roll: Vec<Array3<i16>> = (0..12)
+            .map(|i| {
+                let cast = if i % 3 == 0 { r.range(100.0, 300.0) } else { r.range(400.0, 900.0) };
+                let mut img = picture(seed * 64 + i);
+                for (k, v) in img.iter_mut().enumerate() {
+                    *v = (*v as f64 + lean[k % 3] * cast).clamp(0.0, 4095.0) as i16;
+                }
+                img
+            })
+            .collect();
+        let scp = (seed % 2 == 0).then_some(&scp);
+        let mut all = Vec::new();
+        for film in &films {
+            let mut s = sba::Sba::new(&dll, &dir, film).unwrap();
+            if fpu53 {
+                s.fpu53().unwrap();
+            }
+            let mut dll = sba::RollBalance::new(s, &roll, None, scp).unwrap();
+            let ours = ansel::sba::RollBalance::new(ansel::sba::Balance::new(&dir, film).unwrap(), &roll, None, scp).unwrap();
+            let want: Vec<_> = roll.iter().map(|f| dll.shift(f.view()).unwrap()).collect();
+            let got: Vec<_> = roll.iter().map(|f| ours.shift(f.view()).unwrap()).collect();
+            assert_eq!(want, got, "roll {seed}, {film}, fpu53 {fpu53}");
+            assert!(dll.scp() == ours.scp(), "roll {seed}, {film}, fpu53 {fpu53}: SCP LUTs");
+            all.push(want);
+        }
+        for (n, shifts) in reached.iter_mut().zip(&all) {
+            *n += (shifts != &all[1]) as u32;
+        }
+    }
+    std::fs::remove_dir_all(&tmp).unwrap();
+    eprintln!("fpu53 {fpu53}: rolls that change with the option, by film {reached:?}");
+    // With a least weight of 30 the DLL's weights come out negative, and the film base's colour stands.
+    assert!(reached[0] > 0 && reached[2] > 0, "no roll takes the branch: {reached:?}");
+}
+
 #[test]
 fn flesh_matches_the_dll() {
     flesh(true);
