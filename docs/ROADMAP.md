@@ -152,15 +152,16 @@ Brief; the detail is in [PROTOCOL.md](PROTOCOL.md) and
 
 ### Licence: Unicorn (parked)
 
-Unicorn, which runs the OEM DLLs, is GPL-2.0 and is linked into the
+Unicorn, which runs the OEM Digital ICE, is GPL-2.0 and is linked into the
 AGPL-3.0 binary; the two licences do not allow that combination. Relicensing
 the app as GPL-2.0 is no way out: tao, sync_wrapper, ring, zopfli and
 ab_glyph are Apache-2.0 only, which is incompatible with GPL-2.0. Options:
 
-- run the OEM DLLs in a separate GPL-2.0 helper process;
+- run the OEM Digital ICE in a separate GPL-2.0 helper process;
 - ask Unicorn's maintainers for a linking exception;
-- a build without the OEM path: no OEM Digital ICE or scene balance; our
-  own ICE port and the OEM colour path without scene balance remain.
+- a build without it: our own ICE port replaces the OEM Digital ICE (its
+  output differs). Nothing else needs Unicorn: the scene balances are Rust
+  ports, and the tests that check them against the DLLs are not shipped.
 
 ### Dust in the film gate during calibration
 

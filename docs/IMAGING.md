@@ -27,9 +27,9 @@ F-135+ stream facts come from serial 16402 (captures) and serial 138
 | Framing | the OEM picture grid (`FN_iFramePictures`) | `framing.rs` (`frame_grid`) |
 | Dust removal | OEM Digital ICE under Unicorn, else the native port | `pakon-oem/src/dice.rs`, `pakon-image/src/ice.rs` |
 | Colour | density LUT → per-unit NegMatrix → 12-bit RPD → `rpd.pf` → sRGB | `colour.rs` (`render_oem`); slides `slide.rs` (`render_slide`) |
-| Balance | Ansel SBA + FOS from `PakonIMAu.dll` under Unicorn, else a roll balance | `pakon-oem/src/sba.rs`, `balance.rs` (`roll_balance`) |
+| Balance | Ansel SBA + FOS, ported from `PakonIMAu.dll`, else a roll balance | `pakon-image/src/ansel/` (`sba.rs`, `fos.rs`, `scp.rs`, `pcode.rs`), `balance.rs` (`roll_balance`) |
 | Adjustments | the OEM `PIColorAdjustPlanar` arithmetic, saturation / B&W tone profiles | `colour.rs`, `adjust.rs` |
-| PSI 2.4 (per roll) | KCDFS balance from PSI 2.4's `PakonIMAu.dll`, Kodak CMM to sRGB, EBP finishing | `pakon-oem/src/kcdfs.rs`, `psi24.rs`, `ebp.rs` |
+| PSI 2.4 (per roll) | KCDFS balance, ported from PSI 2.4's `PakonIMAu.dll`, Kodak CMM to sRGB, EBP finishing | `ansel/kcdfs.rs`, `psi24.rs`, `ebp.rs` |
 | Fallback | no EEPROM archive: Dmin positive, `rpd.pf` look for the JPEG | `fallback.rs` |
 | Output | 16-bit TIFFs, JPEG, thumbnails, preview strip, contact sheet, DX metadata | `output.rs`, `film.rs` |
 | Colour engines | per engine (PSI 3, PSI 2.4): RPD profile, scene balance, render, preview decisions; slide and fallback are shared | `pakon-roll/src/engine.rs`, `engine/` |
@@ -492,21 +492,26 @@ cast), so even the fallback leaves it off.
 
 ## Balance
 
-### Ansel scene balance (SBA) under emulation [C]
+### Ansel scene balance (SBA) [C]
 
-The export runs the OEM's own Ansel balance from `oem/PakonIMAu.dll` in
-Unicorn (32-bit x86) and adds each frame's shift to its RPD before
-`rpd.pf` (`pakon-oem/src/sba.rs`). The balance core is plain C, so it runs
-as-is with the structures the OEM C++ wrapper (`AnsSbaCapabilityImpl`) would
-build; every import goes through a cdecl stub (calloc/free, setjmp, the x87
-maths helpers). `pe.rs` maps the DLL at its preferred base, `emu.rs` binds
-the stubs and calls functions.
+The export runs a Rust port of the OEM's Ansel balance
+(`pakon-image/src/ansel/`) and adds each frame's shift to its RPD before
+`rpd.pf`. It was written from the decompiled plain-C core of
+`oem/PakonIMAu.dll`, integer for integer, with the DLL's quirks: the OEM's
+`.dpi`, pcode and hue tables are its parameters.
 
-Why the OEM code runs rather than a reimplementation: the balance logic is
-code, not data, so a port would have to be reverse-engineered function by
-function; emulating only the plain-C core needs neither a 32-bit Windows
-runtime nor the DLL's undocumented C++ interface, and a future port can be
-checked bit for bit against it.
+`pakon-oem` still runs the original core under Unicorn (32-bit x86), as the
+reference: `pakon-oem/tests/native.rs` puts the same made-up pictures through
+both and wants equal numbers, at Windows' x87 precision (53 bits) and at the
+emulator's default (64). It covers every analysis below (SBA, FOS, SCP, flesh,
+CNA, DRA, ContrastAdjust) and PSI 2.4's KCDFS. `PAKON_NATIVE_IMAGES=DIR` adds
+your own analysis pictures (`.npy`, rows x columns x 3, 12-bit RPD). The app
+itself does not load `PakonIMAu.dll`.
+
+One thing to check in the reference [INF]: FOS's third argument looks like the
+whole 56-byte SBA block, whose word at `+0x24` is
+`orderFpoUseExpandedSatLimit` (1 in the default `.dpi`); the host passes only
+`fpo`, so that option reads 0 here. The port follows the host.
 
 | Step | Function | Inputs |
 |---|---|---|
@@ -588,7 +593,7 @@ correcting the roll's grey axis (its slope across channels), clipped to
 LUT-mapped images (the OEM's "afterSCPLutSba" / "afterSCPLutFos"); the render
 applies the LUTs to the RPD before each frame's shift. It is the same Ansel C
 as PSI 2.4's `SbaBuildSCPLuts` (`0x1022b250`): on the same inputs the two
-build identical LUTs (`kcdfs::tests::psi3_scp_builder_matches_psi24`). When
+build identical LUTs (`pakon-oem`'s `kcdfs::tests::psi3_scp_builder_matches_psi24`). When
 FOS finds too few near-neutral samples it reports no grey axis (shorts 9 and
 11 are 0) and the LUTs stay near the identity; a roll too short for FOS has
 no SCP stage. The order of the second pass is inferred from the OEM's names
@@ -604,7 +609,7 @@ blue, comes out neutral with natural skin and whites; a warm roll keeps its
 colour and gains per-frame exposure.
 
 `PAKON_OEM_SBA=0` turns the SBA off, `PAKON_SBA_DMIN=0` leaves the scene
-`dmin` out. If the DLL or its data is missing, or the emulation fails, the
+`dmin` out. If its data is missing, or the balance fails, the
 roll balance is used.
 
 ### Roll balance (fallback) [C]
@@ -753,9 +758,9 @@ scale from the histogram (`cnaLut`; `ansel-cna-default-default.dpi`: slope 0.3-2
 contrast gain up to 1.33 / 2, target sigma 190 / 270), and `contrast-CNEnhanced.dpi` limits its slopes about
 1550. So real PSI 3 stretches each picture's tone in RPD.
 
-**CNA stage** (off; `PAKON_OEM_CNA=1`, a Premium Color Path stage) [C for the curve, INF for its use]. `pakon_oem::cna` runs the
+**CNA stage** (off; `PAKON_OEM_CNA=1`, a Premium Color Path stage) [C for the curve, INF for its use]. `ansel::cna` ports the
 analysis core (`FUN_1022ddc0`, thiscall on `AnsCnaCapabilityImpl`: parameters at +0x0C as `AnsCnaParams`
-prints them, work buffers from +0x88, the curve at +0xDC) under the emulator on each frame's SBA analysis
+prints them, work buffers from +0x88, the curve at +0xDC) and runs on each frame's SBA analysis
 image after the SCP LUTs, with the frame's SBA shift as `redShift` / `greenShift` / `blueShift`. It averages
 R, G, B (plus the shifts) to a neutral, histograms the neutral and its Laplacian (edge pixels, the threshold
 lowered until enough pass), smooths them and builds a curve with slopes between `minSlope` and `maxSlope`,
@@ -790,12 +795,12 @@ detail lands on class 4, high. The other trees (`dTree1`, `deiTree1`) split at 2
 
 | Module | What it is | OEM settings | Output | Modelled |
 |---|---|---|---|---|
-| CNA | Histogram tone scale on the neutral | `cna/ansel-cna-default-default.dpi` | `cnaFwdMat`, `cnaLut`, `cnaInvMat` | yes (`pakon_oem::cna`) |
+| CNA | Histogram tone scale on the neutral | `cna/ansel-cna-default-default.dpi` | `cnaFwdMat`, `cnaLut`, `cnaInvMat` | yes (`ansel::cna`) |
 | Citras | The AutoTone LUT on a blurred, edge-aware neutral (`AnsCitrasOperand::setToneLut`), operand 0x32B | built-in (no data file) | Ima stage | yes (`pakon_image::citras`; Premium exports PFD instead, so only with `PAKON_OEM_PFD=0`) |
 | AST | The LUT on each pixel's neutral, the colour scaled by its slope (`AnsAstOperand::getLuts`), operand 0x32A | built-in | Ima stage | yes (`pakon_image::ast`) |
 | PFD | Pyramid frequency decomposition: the LUT on an edge-preserving pedestal, the texture kept; 8 levels, edge thresholds `7 82 82 74 65 57 49 49` (`AnsPfdOperand::setToneLut`) | `pfd/pfd-CN-35-default.dpi` | Ima aggregate | yes (`pakon_image::pfd`, bit-exact with the DLL) |
-| DRA | Dynamic range to paper 1200-2000 about 1550, curves by scene | `dra/*.dpi`, `*.ttc` (identity but `lowBacklit`, a shadow lift) | `draFwdMat`, `draLut`, `draInvMat` | yes, after CNA (`pakon_oem::dra`) |
-| ContrastAdjust | Slope about 1550, limited per level (`aUpperMinSlope` ...); also takes the user's contrast (`COMBINE_WITH_SLOPE`) | `contrast/contrast-CNEnhanced.dpi` | LUT | the slope limits (`pakon_oem::contrast`); the user contrast is identity (our Contrast slider is a plain slope) |
+| DRA | Dynamic range to paper 1200-2000 about 1550, curves by scene | `dra/*.dpi`, `*.ttc` (identity but `lowBacklit`, a shadow lift) | `draFwdMat`, `draLut`, `draInvMat` | yes, after CNA (`ansel::dra`) |
+| ContrastAdjust | Slope about 1550, limited per level (`aUpperMinSlope` ...); also takes the user's contrast (`COMBINE_WITH_SLOPE`) | `contrast/contrast-CNEnhanced.dpi` | LUT | the slope limits (`ansel::contrast`); the user contrast is identity (our Contrast slider is a plain slope) |
 | ToneHelper | Picks the aggressiveness | `toneHelper/toneHelper-default.dpi`, `AllOnTree1` | none | its root split (`pakon_roll::tone_helper_aggr`) |
 | FUGC | Under-exposure correction per film | `fugc/fugc-defaultParams.dpi`: all range multipliers 0, so no change | LUT | not needed |
 | Falloff | Lens falloff, 0.7 stop | `falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | operand 0x328 | yes (`colour::Falloff`) |
@@ -870,7 +875,7 @@ anything else reads them (CNA included). It corrects brightness, not colour.
   and debug images only; they are not used.
 
 We run the DLL's own `AnsFleshCapabilityImpl::analyze` (`FUN_101c92c0`) on each frame's analysis image (the
-one the SBA saw, after the SCP LUTs) with its SBA shifts (`pakon_oem::flesh`). The code is written on Kodak's
+one the SBA saw, after the SCP LUTs) with its SBA shifts (`ansel::flesh`). The code is written on Kodak's
 IEM image classes, whose type descriptors are made by the DLL's C++ static initializers (the `__xi`/`__xc`
 table, .data `0x10690000..0x10690660`), so the host runs those first, with a small MSVCP71 `std::string`, an
 FS segment for SEH frames, and `type_info::name`; 4 of 392 initializers (wide strings, a log file) are skipped.
@@ -902,8 +907,7 @@ dark corners of flash pictures greyer.
 **Premium Color Path: what is ported [C for the code read].** In the PSI 3 Premium engine (the page's colour engine list, `psi3premium`), or in PSI 3 with `PAKON_OEM_CNA=1`, the PSI 3
 engine builds each frame's AutoTone LUT as `analyzeAutoTone` does (CNA, DRA, ContrastAdjust), takes the
 aggressiveness from CNA's ELMO test and ToneHelper's tree, and renders high frames through PFD and low ones
-through AST. Checked: PFD's pedestal bit for bit against the DLL; CNA, DRA and ContrastAdjust run the DLL's own
-code under the emulator. Not checked against an OEM Premium scan [INF]. On rolls 20, 22, 24-27, 29 and 28
+through AST. Checked bit for bit against the DLL's own code: PFD's pedestal, CNA, DRA and ContrastAdjust. Not checked against an OEM Premium scan [INF]. On rolls 20, 22, 24-27, 29 and 28
 no frame had low aggressiveness, and ContrastAdjust held every frame's upper slope to its minimum. The other
 Premium-only capabilities:
 
@@ -939,8 +943,8 @@ compresses: a picture whose clip points already fit the paper gets identity. `an
   1); we use the file, as for CNA [INF: that the OEM reads it]. A tone transfer curve is `{int count;
   float x[100], y[100], slope[100]}` (0x4B4 bytes; loader `FUN_10227c60`).
 
-`pakon_oem::dra` runs the DLL's defaults and `generateLut` under the emulator (with an FS segment for its
-SEH frame), after each frame's CNA. On roll 000028 most frames' clip points already lie about 1200 .. 2000
+`ansel::dra` ports `generateLut` and runs after each frame's CNA (`pakon_oem::dra` runs the DLL's own under the
+emulator, for the parity test). On roll 000028 most frames' clip points already lie about 1200 .. 2000
 after CNA, so DRA changed little (mean luma 145 -> 144, spread 154 -> 153); synthetic histograms over 800 ..
 2600 come out as 800 -> 1202, 2600 -> 1997.
 
@@ -994,7 +998,7 @@ windows outside the level's minimum and maximum held to them. The limits are `aL
 from `contrast-CNEnhanced.dpi`; `level` comes from the user contrast position (UCP: 1 -> 0, 2 -> 2, 3..6 as
 is) and, at UCP 0, the aggressiveness (high -> 1, else 0). The window settings are the parameter
 constructor's (`FUN_1005dab0`). The user contrast (`COMBINE_WITH_SLOPE`, slopes 1.0 / 1.0) is identity until
-`changeContrast`, which no Pakon software calls. `pakon_oem::contrast` runs `FUN_101d2eb0` under the emulator.
+`changeContrast`, which no Pakon software calls. `ansel::contrast` ports `FUN_101d2eb0`.
 On roll 000028 it held every frame's upper slope to its 0.45 minimum from about 1900 up (renders within 20
 levels of the unconstrained LUT).
 
@@ -1241,8 +1245,8 @@ twice and tops out at 4095), the Noise Filter vertical `lp3` is `[1 2 2] / 5`.
 
 `PIKcdfsStartNewRoll(lut, dmin_r, dmin_g, dmin_b)` (dmin from `0x1000d7b0`), `PIKcdfsAddThumbNail` (250 x 375
 portrait thumbnails, the OEM's lo-res rect; an area-weighted box average of the frame, up to 40 frames), `PIKcdfsChainLoop(do_scp = 1, pref_flag)` and
-`PIKcdfsGetShift_{R,G,B}` (`0x10001e50/80/b0`, `i16` at `[frame + 0x39c6/c8/ca]`). `kcdfs.rs` runs this C core under
-Unicorn (entry points `CiColorCorrectionKcdfs` stages `bStep1` `0x10001940`, `bStep2` `0x10001c20` ->
+`PIKcdfsGetShift_{R,G,B}` (`0x10001e50/80/b0`, `i16` at `[frame + 0x39c6/c8/ca]`). `ansel/kcdfs.rs` ports this C core;
+`pakon-oem/src/kcdfs.rs` runs the original under Unicorn for the parity test (entry points `CiColorCorrectionKcdfs` stages `bStep1` `0x10001940`, `bStep2` `0x10001c20` ->
 `SbaCalcFosResults` `0x1022bb20`, `Sba` `0x102286c0`, `SbaBuildSCPLuts` `0x1022b250` or `Preference` `0x1022ad90`).
 
 Behaviour measured on the real DLL (n thumbnails in one roll):
@@ -1254,6 +1258,11 @@ Behaviour measured on the real DLL (n thumbnails in one roll):
 - Thumbnails: `createAlgData` wants a PORTRAIT image (row stride = `G_GEOMETRY[0]` = short edge) and rotates it itself; `Kcdfs::step1`
   serialises our upright landscape thumbnail rotated 90 deg CCW. The OEM lo-res rect is 250 x 375 (`sba::KCDFS_H/W`). The old
   real-DLL golden `psi24_ref_a` was captured with the stride bug and has been removed; `tests/kcdfs.rs` pins the synthetic roll's shifts instead.
+- It is an earlier build of PSI 3's SBA, so the port shares that core. The differences: `kcdfs.su`'s parameters
+  (its `fpo` counts from 1550) and no limit on a frame's neutral; sample cells in the picture's proportions (PSI 3
+  swaps their height and width); the caller's dmin for every frame; and film format 4 (35 mm negative) where PSI 3
+  says unknown. The format picks the pcode's second statistics table (tag `0x0C`, not `0x0B`), other place weights
+  (`0x102870d4`) and zones numbered from the opposite corner, and counts tungsten-lit samples in the middle zone.
 - dmin matters once thumbnails are unscrambled (stale dmin: MAE 9.6 on the OEM roll; the roll's own base: 1.3).
 
 ### High-bit-depth path
@@ -1595,7 +1604,8 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | framing, all formats, both polarities | exact |
 | saturation / tone tables, slide adjustments | bit-exact |
 | IR plane, native ICE | bit-exact |
-| OEM DICE and SBA under Unicorn | bit-exact |
+| OEM DICE under Unicorn | bit-exact |
+| Ansel analyses (SBA, FOS, SCP, flesh, CNA, DRA, ContrastAdjust) and KCDFS against the DLLs | bit-exact (`pakon-oem/tests/native.rs`) |
 | fallback `invert_c41` | bit-exact |
 | fallback `render_jpeg` | mean 0.43 codes (see above) |
 | prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF bit-identical |
@@ -1658,9 +1668,9 @@ The OEM facts come from reverse engineering the original Kodak/Pakon
 Windows software for interoperability: Ghidra decompilation of `TLB.dll`
 (the F-135 engine), `TLA.dll` / `TLC.dll` and `PakonIMAu.dll`, and
 inspection of `Config/ColorCorrection/` and the Ansel data. No Kodak code is
-reproduced. The OEM binaries the pipeline runs (`PakonIMAu.dll`,
-`DMLDICELib.dll`, and PSI 2.4's `PakonIMAu.dll` under `oem/psi24/`) and
-their data are committed unmodified under `oem/`; the
+reproduced. The OEM binary the pipeline runs (`DMLDICELib.dll`), those the
+tests check the ports against (`PakonIMAu.dll`, and PSI 2.4's under
+`oem/psi24/`) and their data are committed unmodified under `oem/`; the
 ICC profiles and ColNeg data under `profiles/`. The profiles, the Ansel data
 and `PakonIMAu.dll` are © Eastman Kodak Company; `DMLDICELib.dll` is Applied
 Science Fiction's.

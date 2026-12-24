@@ -1,7 +1,8 @@
 //! The OEM image code under Unicorn (ports `tools/oem_dice.py` and
 //! `tools/oem_sba.py`): Applied Science Fiction's Digital ICE
-//! (`oem/DMLDICELib.dll`) and Kodak's Ansel scene and roll balance
-//! (`oem/PakonIMAu.dll`: scene balance, CNA, flesh), 32-bit x86 run in an emulator with stubbed imports.
+//! (`oem/DMLDICELib.dll`), which the app runs, and the analyses of Kodak's Ansel (`oem/PakonIMAu.dll`, and
+//! PSI 2.4's: scene balance, flesh, CNA, DRA, ContrastAdjust), which only the tests run, to check the Rust
+//! ports in `pakon_image::ansel` against. 32-bit x86, run in an emulator with stubbed imports.
 //! Running them is for interoperability; the DLLs stay as shipped.
 
 pub mod cna;
