@@ -134,8 +134,9 @@ pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16
         tone: r.tone_of(i),
     };
     let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
-    if let (None, Some(cmm)) = (&t, o.cmm) {
-        let (out16, out8) = colour::render_stages_cmm(part, &o.negmat, &o.lut, cmm, &stages, adj, r.grey);
+    if let Some(cmm) = o.cmm {
+        let delta = t.as_deref().map(|adj_t| (adj_t, &o.table));
+        let (out16, out8) = colour::render_stages_cmm(part, &o.negmat, &o.lut, cmm, delta, &stages, adj, r.grey);
         return if r.grey && !keep_colour {
             let pos = Picture16Owned::Grey(colour::to_grey(out16.view()));
             let u8s = output::to_u8(&pos.picture());

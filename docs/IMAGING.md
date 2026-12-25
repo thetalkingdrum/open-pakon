@@ -401,27 +401,37 @@ skews and oversaturates the colour.
 ```
 raw16 → x = clamp((raw16 − 300)/4, 1, 16383) → LUT → NegMatrix (all ten terms) → RPD 0…4095
       → [balance: RPD·gain + offset] → [contrast] → [colour offsets] → [unsharp mask]
-      → [B&W: mean of R, G, B] → rpd.pf table at RPD/4095 → 16-bit sRGB
+      → [B&W: mean of R, G, B] → Kodak CMM (`cmm.rs`) → sRGB
 ```
 
-each step clamped to 0…4095. The `rpd.pf` → sRGB transform is a 52³ table on
-exact 8-bit nodes (0, 5, 10, … 255), computed once with LittleCMS (8-bit
-transform, perceptual intent, LittleCMS's built-in sRGB as output) and
-embedded in `pakon-image` (`assets/rpd.srgb52.u8`). It is applied
-trilinearly, so the output keeps 16-bit precision even though each node is
-8-bit. No auto-levels follow.
+each step clamped to 0…4095; no auto-levels follow.
 
 PSI 3 itself makes the sRGB in `PIColorAdjustPlanar` (`0x10013bc0`): `rpd.pf` → `unity.pf` (saturation,
 or a `sat*.pf` profile) → `unity.pf` (B&W tone, or a tone profile) → `srgb.pf`, through `kodakcms.dll`
 (the same CMM binary as PSI 2.4), to 8 bits. Internally `kodakcms.dll` collapses those four profiles into
 one 31³ extended-range linear grid (one node every 100 RPD codes, 0…3000) followed by a 4096-entry sRGB
 output curve, so out-of-gamut blues and cyans pass smoothly through the 0-clip edge before the curve is
-applied. For neutral PSI 3 renders (saturation 0, tone none), `pakon-image::cmm::psi3()` embeds that exact
-31³ grid (`assets/psi3_cmm31.u16`, 178 KB) and output curve (`assets/psi3_cmm31_curve.u16`, 8 KB): `eval_u8`
-matches `PIColorAdjustPlanar`'s 8-bit output bit for bit (0 differences on all captured rolls and full-size
-frames in `tests/psi3_real.rs`), while `eval_f32` evaluates the same grid and curve in floating point for
-smooth 16-bit TIFF exports. Non-zero saturation sliders and B&W tone profiles still re-link `rpd.pf`
-through LittleCMS at runtime.
+applied. `pakon-image::cmm::psi3()` embeds that exact 31³ grid (`assets/psi3_cmm31.u16`, 178 KB) and
+output curve (`assets/psi3_cmm31_curve.u16`, 8 KB):
+
+- **8-bit output (`eval_u8`)** repeats `kodakcms.dll`'s 8-bit integer evaluator (`SpEvaluate` type 1)
+  and `PIColorAdjustPlanar`'s truncating integer contrast/offset arithmetic (`rpd_user_i32`). On neutral
+  renders and on brightness, contrast, and colour-offset sliders (sharpness 0), it matches the real DLL
+  bit for bit (0 differences on all 208 captured sRGB pictures in `tests/psi3_real.rs` and on the slider
+  captures in `tools/sliders`), with one intentional exception: when contrast is non-zero and one or two
+  channels have net offset 0 (brightness included), Kodak's clipping loop (`0x10014910..0x10014937`) stops
+  at the first in-range entry and leaves values over 4095 unclipped on those channels; we always clip
+  cleanly to `0..=4095` rather than copying that bug (no real-picture colour reaches it).
+- **16-bit output (`eval_f32`)** evaluates the same 31³ grid and 4096-entry curve in floating point with
+  float contrast/offset arithmetic so 16-bit TIFFs have no 8-bit banding. Like Kodak's 16-bit evaluator
+  (`SpEvaluate` type 5), it sits ~0.26 u8 levels brighter than `eval_u8` in shadows (at most ~2.5 levels).
+  B&W, auto-black-point, and preview strips derive their 8-bit output via `v >> 8` from the 16-bit image,
+  and `PAKON_PSI3_EBP=1` rounds via `(v + 128) / 257` (none of those are bit-exact to `eval_u8`).
+- **Saturation and B&W tone** add our own float Lab correction (`adjusted_table - base_table`, see below)
+  on top of the Kodak CMM output, so moving off 0 stays on Kodak's CMM without jumping to LittleCMS.
+- The older 52³ LittleCMS table (`assets/rpd.srgb52.u8`, perceptual intent, built-in sRGB) is kept for
+  `render_oem`, the no-EEPROM fallback (`rpd_jpeg`), live strip previews, and as the base for
+  `adjusted_table`'s correction delta.
 
 ### Film types [C]
 
@@ -768,14 +778,20 @@ no values, so OEM output carries no per-film offsets; its comment gives the
 click units above.
 
 Ours (`colour.rs` `Adjust`, `adjust.rs`): the same arithmetic in the order
-scene-balance shift → contrast → offsets → unsharp mask. The automatic
-halves are taken as 0 (where `TLB.dll` fills them is not traced). Values are
-clamped to ±1000 (saturation ±5). Saturation and tone are applied as a
-correction to the `rpd.pf` table (`adjusted_table`): our own float
-evaluation of the input profile → Lab → the profile chain → sRGB (D50,
-Bradford), minus the same without the chain, added to the LittleCMS table.
-An unadjusted table is therefore untouched; our evaluation and LittleCMS's
-differ by a few levels, mostly outside sRGB. Slides get the same
+scene-balance shift → contrast → offsets → unsharp mask (using integer
+truncation `rpd_user_i32` for PSI 3's 8-bit CMM output, matching
+`PIColorAdjustPlanar` bit for bit apart from the DLL's unclipped-overflow
+bug on contrast + zero net offset on 1–2 channels, and floats for 16-bit
+output). The
+automatic halves are taken as 0 (where `TLB.dll` fills them is not traced).
+Values are clamped to ±1000 (saturation ±5). Saturation and tone are
+applied as a correction (`adjusted_table` minus the unadjusted table): our
+own float evaluation of the input profile → Lab → the profile chain → sRGB
+(D50, Bradford), minus the same without the chain, added onto Kodak's CMM
+output on PSI 3 (and onto the LittleCMS table on `render_oem`). An
+unadjusted render is therefore untouched; our evaluation and Kodak's differ
+on single out-of-gamut colours, though mean error on picture colours is
+under a level. Slides get the same
 arithmetic on their 12-bit ROMM values, after the `ColRevLut1` link and
 before `romm.pf` (`render_slide_adjusted`), where the OEM runs
 `PIColorAdjustPlanar` for film type 2.
@@ -908,7 +924,7 @@ being the scan request's option word (`this + 0x300`, set at TLB `+0x32128`). Th
 and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Every Standard stage that changes
 the picture is now modelled (filmLut changes nothing; NRA, flesh, FUGC and falloff are below) and matches the
 real DLL pixel for pixel on whole rolls and on full-size frames, including the final 8-bit sRGB output
-(`tests/psi3_real.rs`; through our whole export, `psi3_exports_match_the_real_dll` in `pakon-roll`). Not checked against an OEM scan from TLX yet.
+(`tests/psi3_real.rs`, all 208 captured sRGB pictures plus `tools/sliders`; through `pakon-roll`'s whole-roll RPD export and 6 full-size frames' `Renderer::render` 8-bit sRGB output in `psi3_exports_match_the_real_dll`). Not checked against an OEM scan saved by TLX yet.
 
 **NRA [C] (on; `PAKON_OEM_NRA=0` turns it off).** PSI 3's noise reduction, the first stage of the transform
 group: `exportNoise` (`FUN_101124e0`) appends it before the colour LUTs (filmLut, SCP, flesh, SBA), FUGC,
@@ -1652,8 +1668,8 @@ grain replaced by grain. The cause of the line-start dark tail is unknown.
 | File | Content |
 |---|---|
 | `frame_NN_raw.tif` | the registered, flat-fielded, dust-cleaned, rotated **negative**, 16-bit linear RGB (black ~300), for inverting in another tool |
-| `frame_NN.tif` | the 16-bit positive: sRGB from the `rpd.pf` / `romm.pf` table (OEM and slide paths), or the `invert_c41` positive (fallback); one channel for B&W |
-| `frame_NN.jpg` | 8-bit (`v >> 8`) of the TIFF, quality 92; in the fallback, the `render_jpeg` look |
+| `frame_NN.tif` | the 16-bit positive: sRGB from Kodak's 31³ CMM (PSI 3, smooth float), Kodak's CMM + EBP (PSI 2.4), `romm.pf` (slides), or the `invert_c41` positive (fallback); one channel for B&W |
+| `frame_NN.jpg` | 8-bit sRGB, quality 92: on PSI 3 colour renders without auto-black-point or EBP, Kodak's bit-exact 8-bit CMM (`eval_u8`, not `v >> 8` of the TIFF); on PSI 2.4 colour renders and `PAKON_PSI3_EBP=1`, rounded `(v + 128) / 257` of the TIFF; on B&W, auto-black-point, and slides, `v >> 8` of the TIFF; in the fallback, the `render_jpeg` look |
 | `thumb_NN.jpg` | every `step`-th pixel so both sides are near 600 px, quality 85 |
 
 The raw scan itself stays as written by the scanner, with its sidecar
@@ -1714,7 +1730,7 @@ the files the code reads; the others below are in the OEM install
 
 | File | What it is | Used for |
 |---|---|---|
-| `rpd.pf` | input profile, 12-bit RPD → Lab (lut16; `RPD_dls_3` + `yellow5`) | negatives and B&W; embedded as `assets/rpd.srgb52.u8`; read at run time for saturation and tone |
+| `rpd.pf` | input profile, 12-bit RPD → Lab (lut16; `RPD_dls_3` + `yellow5`) | PSI 3 negatives and B&W: combined with `unity.pf` × 2 and `srgb.pf` by Kodak's CMM into `assets/psi3_cmm31.u16` + `assets/psi3_cmm31_curve.u16`; also embedded via LittleCMS as `assets/rpd.srgb52.u8` (fallback, live preview, `render_oem`) and read at run time for saturation/tone corrections |
 | `romm.pf` | ROMM RGB input profile, matrix/TRC (no lut16 tag) | slides (`CRInputProfile`); embedded as `assets/romm.srgb52.u8` |
 | `rpd_24.pf` | PSI 2.4's RPD input profile | PSI 2.4; embedded as `assets/rpd_24.srgb52.u8`, and combined with `srgb.pf` by Kodak's CMM into `assets/cmm65*.u*` (see the PSI 2.4 engine) |
 | `ColRevLut1.pf` | device link "Pakon CMY to ROMM12", lut16, 31³ | slides, PosMatrix output → 12-bit ROMM |

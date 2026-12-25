@@ -2513,6 +2513,7 @@ mod tests {
         rolls.sort();
         assert!(!rolls.is_empty());
         let mut wrong = Vec::new();
+        let mut srgb_checked = 0usize;
         for dir in &rolls {
             let name = dir.file_name().unwrap().to_string_lossy().into_owned();
             let given = std::fs::read_to_string(dir.join("roll.txt")).unwrap();
@@ -2588,16 +2589,117 @@ mod tests {
                     }
                     let srgb_path = dir.join(format!("full_srgb_{:02}.u16", k + 1));
                     if let Ok(real_srgb) = std::fs::read(&srgb_path) {
-                        let (_, ours_u8) = srgb_renderer.render(k, part.view(), None).unwrap();
+                        let (Picture16Owned::Rgb(ours_16), ours_u8) = srgb_renderer.render(k, part.view(), None).unwrap() else { panic!("grey") };
                         let n = ours_u8.indexed_iter().filter(|&((y, x, c), &v)| v != real_srgb[(c * h + y) * w + x]).count();
                         if n > 0 {
                             wrong.push(format!("{name}: full-size sRGB frame {}: {n} values", k + 1));
                         }
+                        let bad16 = ours_16
+                            .indexed_iter()
+                            .filter(|&((y, x, c), &v)| (v as f32 / 257.0 - ours_u8[(y, x, c)] as f32).abs() > 3.5)
+                            .count();
+                        if bad16 > 0 {
+                            wrong.push(format!("{name}: full-size 16-bit vs 8-bit frame {}: {bad16} values", k + 1));
+                        }
+                        srgb_checked += 1;
                     }
                 }
             }
             std::fs::remove_dir_all(&work).unwrap();
         }
         assert!(wrong.is_empty(), "{} pictures differ from the real DLL's:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(srgb_checked >= 6, "expected at least 6 full-size sRGB pictures checked, got {srgb_checked}");
+    }
+
+    /// Production PSI 3 path (`Env::oem_path_for` -> `Renderer::new` -> `render`): proves `Psi3::rpd_cmm`
+    /// is wired up, 8-bit matches Kodak's CMM (not LittleCMS), 16-bit stays close to 8-bit, and +1
+    /// saturation stays on the CMM without an engine-switch jump.
+    #[test]
+    fn psi3_production_path_uses_kodak_cmm() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut env = Env::from_env_with_eeprom(&repo, None);
+        env.generic_matrix = true;
+        env.sba = false;
+        env.nra = false;
+        env.fugc = false;
+        env.falloff = false;
+        let oem = env.oem_path_for(ColorEngine::Psi3).expect("Psi3 OEM path");
+        assert!(oem.cmm.is_some(), "Psi3::rpd_cmm must be Some");
+        assert!(env.oem_path_for(ColorEngine::Psi3Premium).unwrap().cmm.is_some());
+
+        // Construct a synthetic negative whose RPD hits a saturated blue/cyan (where LittleCMS gives R > 0
+        // and Kodak CMM clips R cleanly to 0) plus a neutral midtone.
+        let part = Array3::from_shape_fn((4, 4, 3), |(_, x, c)| match (x % 2, c) {
+            (0, 0) => 22000u16,
+            (0, 1) => 12000u16,
+            (0, 2) => 5500u16,
+            _ => 11000u16,
+        });
+        let req = ExportRequest { color_engine: ColorEngine::Psi3, ..Default::default() };
+        let crops = [part.view()];
+        let renderer = Renderer::new(&env, &req, &crops, None, Some(oem), None).unwrap();
+        let (Picture16Owned::Rgb(out16), out8) = renderer.render(0, part.view(), None).unwrap() else { panic!("grey") };
+
+        // Check directly against Kodak's CMM vs LittleCMS on the exact same RPD.
+        let oem2 = env.oem_path_for(ColorEngine::Psi3).unwrap();
+        let cmm = pakon_image::cmm::psi3();
+        let lcms = Table::from_u8(52, pakon_image::RPD_TABLE_U8).unwrap();
+        let mut lcms_differs = false;
+        for y in 0..4 {
+            for x in 0..4 {
+                let px = [part[(y, x, 0)] as f32, part[(y, x, 1)] as f32, part[(y, x, 2)] as f32];
+                let rpd = colour::rpd(px, &oem2.negmat, &oem2.lut, false);
+                let want8 = cmm.eval_u8(rpd.map(|v| (v + 0.5).clamp(0.0, 4095.0) as u16));
+                let lcms8 = lcms.lookup(rpd.map(|v| v / 4095.0)).map(|v| (v * 255.0).round() as u8);
+                if want8 != lcms8 {
+                    lcms_differs = true;
+                }
+                for c in 0..3 {
+                    assert_eq!(out8[(y, x, c)], want8[c], "out8 ({y},{x},{c})");
+                    let d = (out16[(y, x, c)] as f32 / 257.0 - out8[(y, x, c)] as f32).abs();
+                    assert!(d <= 2.5, "out16 vs out8 ({y},{x},{c}): {d}");
+                }
+            }
+        }
+        assert!(lcms_differs, "test pixels did not distinguish Kodak CMM from LittleCMS");
+
+        // +1 saturation must stay on Kodak's CMM (small step from neutral, no jump to LittleCMS).
+        let adj = Adjust { saturation: 1, ..Default::default() };
+        let (_, sat8) = renderer.render(0, part.view(), Some(&adj)).unwrap();
+        let step = out8.iter().zip(sat8.iter()).map(|(&a, &b)| a.abs_diff(b) as f64).sum::<f64>() / out8.len() as f64;
+        assert!(step < 2.0, "saturation +1 jumped by {step:.2} levels (switched off Kodak CMM?)");
+
+        // The sliders and B&W through the app's own render.
+        let base_t = Table::from_u8(52, pakon_image::RPD_TABLE_U8).unwrap();
+        let adj_t = pakon_image::adjust::adjusted_table(&base_t, &repo.join("profiles/rpd.pf"), 1, Tone::None).unwrap();
+        let moved = Adjust { brightness: 25, contrast: 100, ..Default::default() };
+        let (_, moved8) = renderer.render(0, part.view(), Some(&moved)).unwrap();
+        for y in 0..4 {
+            for x in 0..4 {
+                let px = [part[(y, x, 0)] as f32, part[(y, x, 1)] as f32, part[(y, x, 2)] as f32];
+                let rpd = colour::rpd(px, &oem2.negmat, &oem2.lut, false);
+                let k = cmm.eval_u8(rpd.map(|v| (v + 0.5).clamp(0.0, 4095.0) as u16));
+                let (a, b) = (adj_t.lookup(rpd.map(|v| v / 4095.0)), base_t.lookup(rpd.map(|v| v / 4095.0)));
+                let want_moved = cmm.eval_u8(colour::rpd_user_i32(rpd.map(|v| (v + 0.5).clamp(0.0, 4095.0) as i32), Some(&moved)));
+                for c in 0..3 {
+                    let want = (k[c] as f32 + (a[c] - b[c]) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    assert_eq!(sat8[(y, x, c)], want, "saturation +1 ({y},{x},{c})");
+                    assert_eq!(moved8[(y, x, c)], want_moved[c], "brightness and contrast ({y},{x},{c})");
+                }
+            }
+        }
+        // B&W: one channel, no colour, whatever the negative's.
+        let req = ExportRequest { color_engine: ColorEngine::Psi3, film: FilmKind::Bw, ..Default::default() };
+        let bw = Renderer::new(&env, &req, &crops, None, env.oem_path_for(ColorEngine::Psi3), None).unwrap();
+        let (Picture16Owned::Grey(g), _) = bw.render(0, part.view(), None).unwrap() else { panic!("colour") };
+        for y in 0..4 {
+            for x in 0..4 {
+                let px = [part[(y, x, 0)] as f32, part[(y, x, 1)] as f32, part[(y, x, 2)] as f32];
+                let r = colour::rpd(px, &oem2.negmat, &oem2.lut, false);
+                let want = cmm.eval_f32([(r[0] + r[1] + r[2]) / 3.0; 3]);
+                let want = 0.2126 * want[0] + 0.7152 * want[1] + 0.0722 * want[2];
+                assert!((g[(y, x)] as f32 / 65535.0 - want).abs() < 0.001, "B&W ({y},{x})");
+            }
+        }
     }
 }

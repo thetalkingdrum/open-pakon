@@ -157,5 +157,35 @@ mod tests {
         // Saturates above 3000 and clamps codes above 4095.
         assert_eq!(c.eval_u8([3000, 3000, 3000]), c.eval_u8([4095, 4095, 4095]));
         assert_eq!(c.eval_u8([4095, 4095, 4095]), c.eval_u8([9999, 9999, 9999]));
+
+        // Dense 16^3 sweep across 0..=3000: eval_f32 stays tightly aligned with eval_u8 (mean < 0.5, max <= 2.5).
+        let (mut sum, mut max_d, mut cnt) = (0.0f64, 0.0f32, 0u64);
+        for ri in 0..16u16 {
+            for gi in 0..16u16 {
+                for bi in 0..16u16 {
+                    let p = [ri * 200, gi * 200, bi * 200];
+                    let u = c.eval_u8(p);
+                    let f = c.eval_f32(p.map(f32::from));
+                    for ch in 0..3 {
+                        let d = (f[ch] * 255.0 - u[ch] as f32).abs();
+                        sum += d as f64;
+                        max_d = max_d.max(d);
+                        cnt += 1;
+                    }
+                }
+            }
+        }
+        let mae = sum / cnt as f64;
+        assert!(mae < 0.5, "eval_f32 vs eval_u8 MAE too high: {mae:.4}");
+        assert!(max_d <= 2.5, "eval_f32 vs eval_u8 max diff too high: {max_d:.2}");
+
+        // Smoothness across 31^3 cell faces (no discontinuity at multiples of 100 RPD codes).
+        for step in (100..3000).step_by(100) {
+            let a = c.eval_f32([step as f32 - 0.5, 1500.0, 1800.0]);
+            let b = c.eval_f32([step as f32 + 0.5, 1500.0, 1800.0]);
+            for ch in 0..3 {
+                assert!((a[ch] - b[ch]).abs() * 255.0 < 1.5, "seam at {step} ch {ch}: {a:?} vs {b:?}");
+            }
+        }
     }
 }

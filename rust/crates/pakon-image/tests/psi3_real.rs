@@ -10,9 +10,10 @@
 use std::path::Path;
 
 use ndarray::Array3;
+use pakon_image::adjust;
 use pakon_image::ansel::{cna, contrast, dpi::read_dpi, dra, flesh, fugc, sba, scp};
 use pakon_image::cmm;
-use pakon_image::colour::{Balance, Falloff, Stages, ToneScale};
+use pakon_image::colour::{self, Adjust, Balance, Falloff, Matrix, Stages, Table, Tone, ToneScale};
 use pakon_image::film::ProdTable;
 use pakon_image::nra::Nra;
 
@@ -47,8 +48,8 @@ fn lens_falloff(repo: &Path) -> Falloff {
     Falloff { scale: get("scale"), max: get("max"), stops: get("stops"), levels: [get("exposure_min"), get("exposure_max")] }
 }
 
-/// Ours against the DLL's for one roll: what differs, and how many (frames, skin shifts, tone curves, full-size pictures) were compared.
-fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
+/// Ours against the DLL's for one roll: what differs, and how many (frames, skin shifts, tone curves, full-size pictures, sRGB pictures) were compared.
+fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 5]) {
     let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
     assert_eq!(log.lines().last(), Some("done"), "{}: the capture did not finish", dir.display());
     let lines = |start: &'static str| log.lines().filter(move |l| l.split_whitespace().next() == Some(start));
@@ -74,7 +75,7 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
     let (first, _) = sba::roll_balance(&folder, &pictures, &dpi, None, Some([r, g, b]), None).unwrap();
 
     let mut wrong = Vec::new();
-    let mut compared = [frames, 0, 0, 0];
+    let mut compared = [frames, 0, 0, 0, 0];
     let mut seen = vec![false; frames];
 
     // The DLL builds the roll's LUTs again for each picture; without a FOS they change nothing.
@@ -257,6 +258,7 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
             if off > 0 {
                 wrong.push(format!("sRGB {to}: {off} values differ, worst {worst}"));
             }
+            compared[4] += 1;
         }
     }
     (wrong, compared)
@@ -271,14 +273,99 @@ fn psi3_matches_the_real_dll() {
     let mut rolls: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(is_roll).collect();
     rolls.sort();
     let mut all = Vec::new();
-    let mut total = [0; 4];
+    let mut total = [0; 5];
     for roll in rolls {
         let name = roll.file_name().unwrap().to_string_lossy().into_owned();
-        let (wrong, [frames, skin, tones, full]) = compare(&repo, &roll);
-        eprintln!("{name}: {frames} frames, {skin} skin results, {tones} tone curves, {full} full-size pictures, {} differences", wrong.len());
-        total.iter_mut().zip([frames, skin, tones, full]).for_each(|(t, n)| *t += n);
+        let (wrong, [frames, skin, tones, full, srgb]) = compare(&repo, &roll);
+        eprintln!("{name}: {frames} frames, {skin} skin results, {tones} tone curves, {full} full-size pictures, {srgb} sRGB pictures, {} differences", wrong.len());
+        total.iter_mut().zip([frames, skin, tones, full, srgb]).for_each(|(t, n)| *t += n);
         all.extend(wrong.into_iter().map(|w| format!("{name}: {w}")));
     }
     assert!(all.is_empty(), "{} differences from the real DLL:\n{}", all.len(), all.join("\n"));
-    assert!(total[0] >= 36 && total[1] == total[0] && total[2] > 0, "too little in {}: {total:?}", Path::new(&dir).display());
+    assert!(total[0] >= 36 && total[1] == total[0] && total[2] > 0 && total[4] >= 100, "too little in {}: {total:?}", Path::new(&dir).display());
+}
+
+/// Real `PIColorAdjustPlanar` slider captures (`tools/sliders/`): brightness, contrast, colour offsets
+/// must match bit for bit through `render_stages_cmm`; saturation and B&W tone stay on the CMM via delta.
+#[test]
+fn psi3_sliders_match_the_real_dll() {
+    let Some(dir) = std::env::var_os("PAKON_PSI3_REAL") else { return };
+    let sliders = Path::new(&dir).join("tools/sliders");
+    assert!(sliders.join("adj.txt").is_file(), "missing slider captures at {}", sliders.display());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let grid = u16s(&sliders.join("grid.u16"));
+    let n = grid.len() / 3;
+    let nreal: usize = std::fs::read_to_string(sliders.join("nreal")).unwrap().trim().parse().unwrap();
+    let raw = Array3::from_shape_fn((1, n, 3), |(_, i, c)| pakon_image::RAW_BLACK as u16 + 4 * (grid[c * n + i] + 1));
+    let mut m: Matrix = [[0.0; 10]; 3];
+    (0..3).for_each(|c| m[c][c] = 1.0);
+    let lut: Vec<f32> = (0..16384).map(|i| i as f32 - 1.0).collect();
+    let cmm = cmm::psi3();
+    let base = Table::from_u8(52, pakon_image::RPD_TABLE_U8).unwrap();
+
+    // Neutral + brightness / contrast / colour offset sliders: bit-exact 8-bit through render_stages_cmm.
+    let exact_cases = [
+        ("neutral", Adjust::default()),
+        ("bright25", Adjust { brightness: 25, ..Default::default() }),
+        ("brightm25", Adjust { brightness: -25, ..Default::default() }),
+        ("red50", Adjust { red: 50, ..Default::default() }),
+        ("con25", Adjust { contrast: 25, ..Default::default() }),
+        ("conm25", Adjust { contrast: -25, ..Default::default() }),
+        ("con100b25", Adjust { contrast: 100, brightness: 25, ..Default::default() }),
+    ];
+    for (name, adj) in exact_cases {
+        let real = std::fs::read(sliders.join(format!("adj_{name}.u8"))).unwrap();
+        let (out16, out8) = colour::render_stages_cmm(raw.view(), &m, &lut, cmm, None, &Stages::default(), adj.clean().as_ref(), false);
+        let mut diff8 = 0usize;
+        let (mut sum16, mut max16) = (0.0f64, 0.0f32);
+        for i in 0..n {
+            for c in 0..3 {
+                let want = real[c * n + i];
+                if out8[(0, i, c)] != want {
+                    diff8 += 1;
+                }
+                if i < nreal {
+                    let d = (out16[(0, i, c)] as f32 / 257.0 - want as f32).abs();
+                    sum16 += d as f64;
+                    max16 = max16.max(d);
+                }
+            }
+        }
+        assert_eq!(diff8, 0, "{name}: {diff8} of {} 8-bit values differ", 3 * n);
+        let mae16 = sum16 / (3 * nreal) as f64;
+        eprintln!("slider {name}: 8-bit 0 diffs, 16-bit vs DLL 8-bit mae={mae16:.3} max={max16:.2}");
+        let max_lim = if name == "neutral" { 2.6 } else { 4.5 };
+        assert!(mae16 < 0.7 && max16 <= max_lim, "{name}: 16-bit drift mae={mae16:.3} max={max16:.2}");
+    }
+
+    // Saturation & B&W tone via CMM + (adjusted_table - base_table): no engine-switch jump off neutral.
+    let neutral = std::fs::read(sliders.join("adj_neutral.u8")).unwrap();
+    let approx_cases = [
+        ("satp1", 1, Tone::None, 0.50, Some(0.65)),
+        ("satm1", -1, Tone::None, 0.50, Some(0.65)),
+        ("satp5", 5, Tone::None, 0.70, None),
+        ("satm5", -5, Tone::None, 0.65, None),
+        ("warm", 0, Tone::Warm, 0.85, None),
+    ];
+    for (name, sat, tone, max_mae, max_step) in approx_cases {
+        let real = std::fs::read(sliders.join(format!("adj_{name}.u8"))).unwrap();
+        let adj = Adjust { saturation: sat, tone, ..Default::default() };
+        let adj_t = adjust::adjusted_table(&base, &repo.join("profiles/rpd.pf"), sat, tone).unwrap();
+        let (_, out8) = colour::render_stages_cmm(raw.view(), &m, &lut, cmm, Some((&adj_t, &base)), &Stages::default(), Some(&adj), false);
+        let (mut sum_dll, mut sum_step) = (0.0f64, 0.0f64);
+        for i in 0..nreal {
+            for c in 0..3 {
+                let got = out8[(0, i, c)] as f64;
+                sum_dll += (got - real[c * n + i] as f64).abs();
+                sum_step += (got - neutral[c * n + i] as f64).abs();
+            }
+        }
+        let mae = sum_dll / (3 * nreal) as f64;
+        let step = sum_step / (3 * nreal) as f64;
+        eprintln!("slider {name}: real-picture MAE vs DLL = {mae:.3}, step from neutral = {step:.3}");
+        assert!(mae < max_mae, "{name}: MAE {mae:.3} >= {max_mae}");
+        if let Some(lim) = max_step {
+            assert!(step < lim, "{name}: step from neutral {step:.3} >= {lim} (engine jump?)");
+        }
+    }
 }
