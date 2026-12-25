@@ -650,9 +650,15 @@ this step was added, the LUTs' gains were R 1.15, G 0.91, B 0.96, and frames cam
 and less green (mean −2.5 / −10.8 / −8.4 levels in 8-bit).
 
 Checked against the real `PakonIMAu.dll`, run through its own Ansel workflow under Wine on two rolls of 36
-frames and variants of them (`pakon-image/tests/psi3_real.rs`): SCP LUTs, shifts and flesh results are
-exact, and so are CNA, DRA and ContrastAdjust on the picture the DLL gave them. That picture has the lens
-falloff in it already; ours goes to CNA without it.
+frames and variants of them (`pakon-image/tests/psi3_real.rs`; 15 rolls, 314 pictures, Standard and Premium): every
+step is exact, from the SCP LUTs, shifts and flesh to CNA's own input picture, the AutoTone curves and
+the finished 12-bit picture, pixel for pixel. The order it proves:
+
+1. NRA, on the picture in whole numbers;
+2. the SCP LUTs, then the frame's shift (SBA + flesh), clamped to 0..4095;
+3. FUGC, a curve per channel;
+4. the lens falloff, when the exposure level allows it;
+5. Premium only: the AutoTone LUT, through PFD or AST.
 
 Not modelled: each strip as its own Ansel roll, and the positive mode. By eye (serial 3054): a roll whose film base was
 off-nominal (red ~0.15 D low), which the roll balance below left strongly
@@ -716,7 +722,7 @@ Color Adjust sliders; which `SAV_*` flags it sends was not traced.
 |---|---|---|---|
 | Use Scratch Removal (if available) | `0x80` | Digital ICE | Digital ICE |
 | Use Color Correction (12 bit RPD) | `0x10` | the picture's density LUT (`FUN_10022a60`), then the 3×10 NegMatrix to 12-bit RPD (`FUN_1000d880`; slide film also `PIColorCorrectColRevPlanar`) | `rpd_base` |
-| Use Color Scene Balance Algorithm (8 bit sRGB) | `0x20` | `PIAnselColorSceneBalancePlanar` on the RPD picture, into a new picture: the Ansel cascade | NRA, SCP, SBA, flesh, falloff, and in Premium CNA, DRA, ContrastAdjust, PFD / AST |
+| Use Color Scene Balance Algorithm (8 bit sRGB) | `0x20` | `PIAnselColorSceneBalancePlanar` on the RPD picture, into a new picture: the Ansel cascade | NRA, SCP, SBA, flesh, FUGC, falloff, and in Premium CNA, DRA, ContrastAdjust, PFD / AST |
 | Use Color Adjustments | `0x40` | `PIColorAdjustPlanar` (`FN_bApplyColorAdjustments`, below) | the Adjust sliders |
 | Use low resolution buffer | `0x08` | saves from the preview-sized buffer | none (exports are full size) |
 
@@ -818,8 +824,15 @@ lowered until enough pass), smooths them and builds a curve with slopes between 
 pinned at the pivot (1550, or the pivot percentile). The render applies the first 4096 entries to the mean of
 R, G, B after the shift and adds the change to each channel (`cnaFwdMat` -> `cnaLut` -> `cnaInvMat` read as a
 neutral / colour-difference split; the matrices' values are not read) with `PAKON_OEM_CITRAS=0`; by default
-the LUT, after DRA and ContrastAdjust, goes through PFD or AST, as Premium renders it (below). Not modelled:
-the analysis image size the OEM gives CNA. The preview strip has no CNA. On a 35-frame flash roll (serial 138) the 5-95 % luma spread went
+the LUT, after DRA and ContrastAdjust, goes through PFD or AST, as Premium renders it (below). The preview strip has no CNA.
+
+*CNA's input [C, the real DLL's own pictures].* CNA gets the analysis picture after the SCP LUTs, the frame's
+shift (already in it, so CNA's own three shifts are 0), FUGC and the lens falloff, but **without** NRA. Two oddities
+of the DLL are part of it: FUGC takes red's curve for all three channels, and the falloff vector is read one
+pixel further out than in the render (`ansel::fugc::analysis_picture`). Until 2026-12-25 ours went in without FUGC and
+falloff, 40-44 codes off on average.
+
+The numbers here are from before that. On a 35-frame flash roll (serial 138) the 5-95 % luma spread went
 from 140 to 163 (PSI 2.4: 190), the mean luma from 137 to 140.
 
 **AutoTone: the module map [C unless marked].** `ColorNegativePath::exportAutoTone` (`FUN_10106f30`) does not
@@ -852,8 +865,8 @@ detail lands on class 4, high. The other trees (`dTree1`, `deiTree1`) split at 2
 | PFD | Pyramid frequency decomposition: the LUT on an edge-preserving pedestal, the texture kept; 8 levels, edge thresholds `7 82 82 74 65 57 49 49` (`AnsPfdOperand::setToneLut`) | `pfd/pfd-CN-35-default.dpi` | Ima aggregate | yes (`pakon_image::pfd`, bit-exact with the DLL) |
 | DRA | Dynamic range to paper 1200-2000 about 1550, curves by scene | `dra/*.dpi`, `*.ttc` (identity but `lowBacklit`, a shadow lift) | `draFwdMat`, `draLut`, `draInvMat` | yes, after CNA (`ansel::dra`) |
 | ContrastAdjust | Slope about 1550, limited per level (`aUpperMinSlope` ...); also takes the user's contrast (`COMBINE_WITH_SLOPE`) | `contrast/contrast-CNEnhanced.dpi` | LUT | the slope limits (`ansel::contrast`); the user contrast is identity (our Contrast slider is a plain slope) |
-| ToneHelper | Picks the aggressiveness | `toneHelper/toneHelper-default.dpi`, `AllOnTree1` | none | its root split (`pakon_roll::tone_helper_aggr`) |
-| FUGC | Under-exposure correction per film | `fugc/fugc-defaultParams.dpi`: all range multipliers 0, so no change | LUT | not needed |
+| ToneHelper | Picks the aggressiveness | `toneHelper/toneHelper-default.dpi`, `AllOnTree1` | none | its root split (`ansel::contrast::aggressiveness`) |
+| FUGC | A curve at the thin end of the scale (its under-exposure ranges are off: all multipliers 0) | `fugc/fugc-defaultParams.dpi`, `NoShift_fugc-generic0225.lut` | LUT | yes (`ansel::fugc`) |
 | Falloff | Lens falloff, 0.7 stop | `falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | operand 0x328 | yes (`colour::Falloff`) |
 | FilmLut | Per-film 3-band LUT | `filmLut/filmLut-scanner-prod-gen-default-default-default.lut`: all 4096 rows identity | LUT | not needed |
 | ASEA | Archive mode (7) instead of AutoTone: flare, contrast, falloff LUTs | | operand 0x330 | not used for 35 mm |
@@ -879,8 +892,8 @@ being the scan request's option word (`this + 0x300`, set at TLB `+0x32128`). Th
 **Premium Color Path** checkbox; Pakon's own automation script (`XPanPreScan.au3`) leaves it off
 (`$UsePremiumColorPath = False`). So a default PSI 3 scan has no AutoTone stage at all: its tone is SBA + SCP
 and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Every Standard stage that changes
-the picture is now modelled (FUGC and filmLut change nothing; NRA, flesh and falloff are below). Not checked
-against an OEM scan yet.
+the picture is now modelled (filmLut changes nothing; NRA, flesh, FUGC and falloff are below) and matches the
+real DLL pixel for pixel on whole rolls (`tests/psi3_real.rs`). Not checked against an OEM scan from TLX yet.
 
 **NRA [C] (on; `PAKON_OEM_NRA=0` turns it off).** PSI 3's noise reduction, the first stage of the transform
 group: `exportNoise` (`FUN_101124e0`) appends it before the colour LUTs (filmLut, SCP, flesh, SBA), FUGC,
@@ -889,9 +902,11 @@ declares its noise stage with selector 2 (`declareNoise`, `FUN_10111e00`; called
 `FUN_10064ff0`): NRA on, PNR (the pyramid noise reduction) off. Ansel's separate CN-Premium path (`CN-Premium.cpp`), which
 Pakon does not use (its Premium Color Path is CN-Enhanced too), passes 3: PNR only.
 
-- Noise table: `noiseTable/negative35-0100.tbl`, picked by `noiseTable.map` for 35 mm negative of an ISO
-  outside the listed ranges. Pakon never puts `filmIso` in the scene, so the CN context's -1 (`FUN_1004fc20`)
-  is used. The table has σ per code value 0..4095 for R, G, B (17-31 / 18-31 / 23-70).
+- Noise table: picked by the film's ISO (`noiseTable.map`): `negative35-0200.tbl` for ISO 160-200, `-0400` for 400,
+  `-0800` for 800-3200, else `-0100`. The ISO comes from the DX product and generation codes through
+  `common-ProdCodeTable.dpi`; a roll without them has none and gets `-0100`. The real DLL's
+  pictures of DX 78/13 and of no DX show both cases. The table has σ per code
+  value 0..4095 for R, G, B (`-0100`: 17-31 / 18-31 / 23-70).
 - Analysis (`AnsNraCapabilityImpl::analyze`, around `0x1020cc80`): with `bUseFalloff` (default on in
   `FUN_1020c530`; no OEM DPI sets it) it copies the table and ramps each band down below a knee
   (`FUN_10255c20`): from code 700 / 1000 / 1300 (R / G / B), σ drops by 0.0387 / 0.0370 / 0.0419 per code
@@ -902,8 +917,8 @@ Pakon does not use (its Premium Color Path is CN-Enhanced too), passes 3: PNR on
   lines through the centre (row, column, both diagonals, 11 long) that differ from it by less than σ(centre),
   strictly; σ = 0 leaves it alone. The mean is `sum × 4 × (2³⁰ / n + 1) >> 32`.
 
-`pakon_image::nra` ports it. `colour::render_oem_scp` rounds the RPD picture to integers, filters it, then runs
-the rest. The picture's edges are repeated for the window [INF: the OEM's border handling is not traced]. The
+`pakon_image::nra` ports it. `colour::render_stages` rounds the RPD picture to integers, filters it, then runs
+the rest. At the picture's edges the window is mirrored without repeating the edge pixel. The
 preview strip has none. On roll 000028 (Base 16) the high-pass noise of the JPEGs fell by 8-20 % and the mean
 change was 1.7 levels; edges stay sharp. A roll takes about 4 s longer.
 
@@ -921,7 +936,8 @@ anything else reads them (CNA included). It corrects brightness, not colour.
   weighting (`FUN_10271bc0`, `axialProb`, `clipAmount`) then give each pixel a belief, 0..255; above 20 it counts.
 - Shift: `-(mean - fleshNeutralAim) * frontLitBeta` (`backLitBeta` below the aim), with `fleshNeutralAim =
   2740` and both betas 0.69, rounded through the DLL's own steps. Zero when the skin covers less than
-  `fleshCountThresh` (0.625 %) of the picture, or the exposure level is under `exposureLimit` (-4).
+  `fleshCountThresh` (0.625 %) of the picture. The file also has an `exposureLimit` of -4; the analysis core has no test on it that we
+  found, and our port, without one, agrees with the DLL on a frame of level -4.5.
 - The 3D LUT (`ROMM_LST_SkinProb_041403_v5_pack`) and the Bayes net (`skinSBA.bn`) are for the advanced path
   and debug images only; they are not used.
 
@@ -947,18 +963,28 @@ render's:
 The file is `falloff-srcType-SUC-NEGATIVE_35-NO.dpi` (`scale = 1250`, `max = 4095`, `stops = 0.70`): `-YES` is
 for a single-use camera, a camera ID in 800000000..998999999 (`FUN_10202b50`), which a scan never carries.
 `scale` is 1000 RPD per density × film gamma 0.625 × 2 (cos⁴ = (1 + tan²)⁻²), so the corner of a 3:2 frame gets
-131 RPD, the full 0.7 stop. It runs only for an exposure level in `(exposure_min, exposure_max]` = (-0.5, 7.0];
-the level is the CN context's `+0x4BC`, which starts at 0.0 (`FUN_1004f610` from the constructor
-`FUN_1004fc20`). Nothing in Pakon's path writes it: AutoTone only hands it to ToneHelper, which reads it
-(`FUN_101dcc50`), and the one other write to an offset 0x4BC is in a JPEG settings parser. So it always runs,
-in Premium too.
+131 RPD, the full 0.7 stop. It runs only for an exposure level from `exposure_min` to `exposure_max`, -0.5 to 7.0,
+both included. The level is worked out from the frame's first-round density (`0x102aebd0`):
+`0.5 * div_round((density N - the film's aim N) * 1190, 170000)`, so in half steps, and a frame well under the aim gets
+no falloff. An earlier reading here, that the level stays 0 and the falloff always runs, was wrong: the real DLL
+skips it on such frames (`extreme`, `fogged-ends`).
 On roll 000028 it lifts the corners of the JPEGs by 33 luma levels on average (centre unchanged), which makes
 dark corners of flash pictures greyer.
+
+**FUGC [C] (on; `PAKON_OEM_FUGC=0` turns it off).** Film under-exposure gamma correction, between the shift and the
+falloff (`AnsFugcCapabilityImpl`, `FUN_101fc370`; LUT `FUN_101f82c0`). Its ranges are switched off
+(`fugc-defaultParams.dpi`, all multipliers 0), but the curve itself, `NoShift_fugc-generic0225.lut` for every film,
+is not a straight line: it pulls codes near the film base down, by up to 205 at the very bottom, and leaves normal
+exposure alone. Per channel it is laid so that its `aTableDmin` falls on the frame's film base (the last balance
+round's, plus the frame's shift). If the film base of any channel is under a fifth or over twice `aFilmAimDmin`, the aim
+(500 / 1000 / 1000) is used for all three. Deep shadows get darker. `ansel::fugc`; not in the preview strip, nor for
+photos opened from a folder, which have no film base on this scale.
 
 **Premium Color Path: what is ported [C for the code read].** In the PSI 3 Premium engine (the page's colour engine list, `psi3premium`), or in PSI 3 with `PAKON_OEM_CNA=1`, the PSI 3
 engine builds each frame's AutoTone LUT as `analyzeAutoTone` does (CNA, DRA, ContrastAdjust), takes the
 aggressiveness from CNA's ELMO test and ToneHelper's tree, and renders high frames through PFD and low ones
-through AST. Checked bit for bit against the DLL's own code: PFD's pedestal, CNA, DRA and ContrastAdjust. Not checked against an OEM Premium scan [INF]. On rolls 20, 22, 24-27, 29 and 28
+through AST. Checked bit for bit against the DLL's own code: PFD's pedestal, CNA, DRA and ContrastAdjust. The whole Premium picture is exact against the real DLL
+on two rolls of 36 (`tests/psi3_real.rs`; every frame high, so AST, which has only its own unit tests, has not been compared with the DLL). On rolls 20, 22, 24-27, 29 and 28
 no frame had low aggressiveness, and ContrastAdjust held every frame's upper slope to its minimum. The other
 Premium-only capabilities:
 
@@ -1031,7 +1057,7 @@ picture's tone changes and its local detail stays.
      of the pixel's own neutral near strong edges (no halos), and each channel gets `T[idx] - idx`, clipped to
      0..4095 (`FUN_10167bf0`).
 
-`pakon_image::citras` ports it. `colour::render_oem_scp` takes the RPD field before the user's contrast and
+`pakon_image::citras` ports it. `colour::render_stages` takes the RPD field before the user's contrast and
 offsets, rounds the neutral and the LUT to integers, adds Citras's change to each channel, then applies the
 sliders. Premium exports PFD rather than Citras when PFD is on (Pakon's mode 2), so the engine uses Citras
 only with `PAKON_OEM_PFD=0`. The blur's size is in pixels, so a reduced preview is smoothed relatively more than the export. On roll 000028 (serial 138, Base
@@ -1066,11 +1092,12 @@ decomposition: the LUT on a smooth, edge-preserving pedestal of the neutral, wit
 pedestal) added back unchanged, so the tone changes, local contrast and grain stay, and edges get no halos.
 Settings `pfd-CN-35-default.dpi` (`pfd.map`, source type 1): 8 levels, pedestalSigma 0.9, gradient thresholds
 82 82 74 65 57 49 49, residualThresholdFactor 0.8, controlSignalThreshold 60, controlSignalGain 1.4,
-nBaseFilterPasses 1; validated by `FUN_10127dd0` (fewer levels when the picture's smaller side, halved,
-drops under the Gaussian's 5 taps).
+nBaseFilterPasses 1. `FUN_10127dd0` fits them to the picture's size (fewer levels for a small one), but the op
+gives it a copy and drops the result: the filter always runs 8 levels.
 
 1. The op (`ImaPfdOp<short>`, `FUN_100aa3c0`) splits each pixel (`FUN_100aac50`): neutral
-   `((R + G + B) * 0x5555 + 0x8000) >> 16`, colour `(2G - R - B) / 4` and `(R - B) / 2` rounded away from 0.
+   `((R + G + B) * 0x5555 + 0x8000) >> 16`, colour `(2G - R - B) / 4` and `(B - R) / 2`, rounded to the
+   nearest except that a whole number under 0 goes down by 1 (so the sign of B - R matters).
 2. Pyramid (`FUN_1024ea10`): each level 2x2 block means to `(n + 1) / 2 + 1` (`FUN_10297300`; blocks at
    2o - 1, 2o, the first and last two clamped to the edge), the detail is the level minus its expansion
    (`FUN_10296ff0`, 9-3-3-1 weights, `(s + 8) >> 4`); the last level is the base.
@@ -1078,14 +1105,14 @@ drops under the Gaussian's 5 taps).
    gradient `gx^2 + gy^2` (edges mirrored) against `(6 t)^2`, `t` the level's threshold; up to it 128 (flat),
    from 4x it 0 (edge), between a table (`DAT_1069d290`). The threshold rises by `trunc((c - 77) * 1.4)` where
    the coarser level's signal `c` is above 77. The base levels (6 and 7 at 8 levels) blend the base toward its
-   Gaussian by the signal (`FUN_102963e0`; sigma 0.9, 5 taps, edges reflected, vertical pass first, rounded
-   after each); the finer levels scale their detail by `(128 - c) >> 7` (`FUN_10296760`) before adding the
+   Gaussian by the signal (`FUN_102963e0`; sigma 0.9 as whole weights 617 3931 7288 3931 617 over 16384, edges
+   reflected, vertical pass first, rounded after each); the finer levels scale their detail by `(128 - c) >> 7` (`FUN_10296760`) before adding the
    expanded picture, with thresholds times 0.8. Clamped to 0..4095, this is the pedestal.
 4. Texture = neutral - pedestal; the new neutral `lut[pedestal] + texture`, back to R, G, B
-   (`FUN_100aa980`, `G = n + 4/3 C1`, `R, B = n - 2/3 C1 +- C2`), each clamped to 0..4095.
+   (`FUN_100aa980`, `G = n + 4/3 C1`, `R, B = n - 2/3 C1 -+ C2`), each clamped to 0..4095.
 
 `pakon_image::pfd` ports it; a test runs the DLL's pedestal filter (`FUN_10161ed0`) under the emulator and
-matches it bit for bit on four sizes (4 to 8 levels). On roll 000028 the PFD render is within a few levels
+matches it bit for bit on ten pictures from 9x7 to 701x660, and the 72 Premium pictures of the real DLL are exact. On roll 000028 the PFD render is within a few levels
 of the Citras one on average (mean luma 144 for both), with fine detail kept.
 
 ## Colour: the PSI 2.4 engine [C]
@@ -1416,7 +1443,8 @@ with their shifts.
 - `tests/kcdfs_real.rs` runs the KCDFS port on the thumbnails given to the real DLL on Windows and wants its SCP LUTs and
   shifts exactly (`PAKON_PSI24_KCDFS=<capture dir>`; one real roll of 25 frames, the shifts of 19 of them asked for).
 - `tests/psi3_real.rs` does the same for PSI 3 on whole rolls given to the real DLL under Wine: SCP LUTs, shifts,
-  flesh results, and Premium's tone curves (`PAKON_PSI3_REAL=<capture dir>`, one folder in it per roll).
+  flesh results, exposure levels, film bases, CNA's input, Premium's tone curves and aggressiveness, and the finished
+  12-bit pictures, all without tolerance (`PAKON_PSI3_REAL=<capture dir>`, one folder in it per roll).
 
 `psi24_tables <harness out dir> [<output dir>]`: reorders the CMM harness output into `cmm65.u16` and `cmm65_u8.u8`
 and checks them against the committed tables (exit 1 on a difference); with an output dir it also writes them there.
@@ -1744,6 +1772,7 @@ export worker rule".
 | `PAKON_OEM_DRA=0` | with CNA on: no DRA after it |
 | `PAKON_OEM_CONTRAST=0` | with CNA on: no ContrastAdjust slope limits |
 | `PAKON_OEM_PFD=0` | with CNA on: high-aggressiveness frames through Citras instead of PFD |
+| `PAKON_OEM_FUGC=0` | no OEM FUGC curve near the film base (PSI 3) |
 | `PAKON_OEM_FALLOFF=0` | no OEM lens falloff (PSI 3) |
 | `PAKON_PSI3_EBP=1` | PSI 2.4's EBP stages on PSI 3's colour render (an experiment; PSI 3 has no EBP for negatives) |
 | `PAKON_OEM_IR_CROSSTALK=0` | no red-to-infrared correction before Digital ICE (base F-135) |

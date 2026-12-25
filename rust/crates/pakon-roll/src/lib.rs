@@ -4,7 +4,7 @@
 //! balances, renders and writes each frame.
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
-//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
+//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_FUGC, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
 //! PAKON_SBA_DMIN, PAKON_OEM_DICE, PAKON_EXPORT_THREADS
 //! ([`Env::from_env`]).
 
@@ -15,7 +15,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use ndarray_npy::{ViewNpyExt, WriteNpyExt};
 use pakon_image::ansel::dpi::read_dpi;
-use pakon_image::ansel::{cna, contrast, dra, flesh, kcdfs, picture, sba, scp};
+use pakon_image::ansel::sba::FrameBalance;
+use pakon_image::ansel::{cna, contrast, dra, flesh, fugc, kcdfs, picture, sba, scp};
 use pakon_image::colour::{self, Adjust, Balance, Matrix, Table, Tone};
 use pakon_image::decode::Layout;
 use pakon_image::film::{Film, ProdTable};
@@ -192,6 +193,9 @@ pub struct Env {
     pub dra: bool,
     /// ContrastAdjust's slope limits after DRA, as Premium Color Path does (on, `PAKON_OEM_CONTRAST=0` turns it off).
     pub contrast_adjust: bool,
+    /// The OEM FUGC curve after the scene balance, darkening the thin end of the negative (PSI 3; on,
+    /// `PAKON_OEM_FUGC=0` turns it off).
+    pub fugc: bool,
     /// The OEM lens falloff after the scene balance (PSI 3; on, `PAKON_OEM_FALLOFF=0` turns it off).
     pub falloff: bool,
     /// The OEM flesh (skin) exposure correction added to the scene balance (PSI 3; on,
@@ -230,7 +234,7 @@ pub(crate) fn lens_falloff(env: &Env) -> Option<colour::Falloff> {
         let get = |k: &str| -> Result<f32, String> {
             d.get(k).and_then(|v| v.first()).ok_or(format!("{k} missing"))?.parse::<f32>().map_err(|e| format!("{k}: {e}"))
         };
-        Ok(colour::Falloff { scale: get("scale")?, max: get("max")?, stops: get("stops")? })
+        Ok(colour::Falloff { scale: get("scale")?, max: get("max")?, stops: get("stops")?, levels: [get("exposure_min")?, get("exposure_max")?] })
     };
     match read() {
         Ok(f) => Some(f),
@@ -242,12 +246,28 @@ pub(crate) fn lens_falloff(env: &Env) -> Option<colour::Falloff> {
     }
 }
 
-/// The OEM NRA noise reduction (PSI 3), unless `PAKON_OEM_NRA=0` or its noise table is missing.
-pub(crate) fn noise_reduction(env: &Env) -> Option<pakon_image::nra::Nra> {
+/// The OEM FUGC stage (PSI 3), unless `PAKON_OEM_FUGC=0` or its files are missing.
+pub(crate) fn film_curve(env: &Env) -> Option<fugc::Fugc> {
+    if !env.fugc {
+        return None;
+    }
+    match fugc::Fugc::read(&fugc::fugc_dir(&env.repo)) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("WARNING: OEM FUGC off ({e})"));
+            None
+        }
+    }
+}
+
+/// The OEM NRA noise reduction (PSI 3) for film of speed `iso` (0: not known), unless `PAKON_OEM_NRA=0` or its
+/// noise table is missing.
+pub(crate) fn noise_reduction(env: &Env, iso: u32) -> Option<pakon_image::nra::Nra> {
     if !env.nra {
         return None;
     }
-    match pakon_image::nra::Nra::load(&env.repo.join("oem/ansel")) {
+    match pakon_image::nra::Nra::load(&env.repo.join("oem/ansel"), iso) {
         Ok(n) => Some(n),
         Err(e) => {
             static WARN: std::sync::Once = std::sync::Once::new();
@@ -344,6 +364,7 @@ impl Env {
             pfd: var("PAKON_OEM_PFD").as_deref() != Some("0"),
             dra: var("PAKON_OEM_DRA").as_deref() != Some("0"),
             contrast_adjust: var("PAKON_OEM_CONTRAST").as_deref() != Some("0"),
+            fugc: var("PAKON_OEM_FUGC").as_deref() != Some("0"),
             falloff: var("PAKON_OEM_FALLOFF").as_deref() != Some("0"),
             flesh: var("PAKON_OEM_FLESH").as_deref() != Some("0"),
             nra: var("PAKON_OEM_NRA").as_deref() != Some("0"),
@@ -580,30 +601,14 @@ fn sba_inputs(env: &Env, raw: &Path, rgb: ArrayView3<u16>, first_frame: Option<u
 /// The OEM scene balance of a set of frames: the per-frame RPD shifts, the roll's SCP LUTs and the
 /// per-frame CNA tone scales, when those stages ran.
 pub(crate) struct OemBalance {
+    /// With the skin's part in.
     pub shifts: Vec<[f32; 3]>,
+    /// Each frame's film base and exposure level, for FUGC and the lens falloff.
+    pub frames: Vec<FrameBalance>,
     pub scp: Option<scp::ScpLuts>,
     pub tones: Option<Vec<Box<[f32; 4096]>>>,
     /// Per-frame AutoTone aggressiveness (1 low, 2 high) with the tones.
     pub aggr: Option<Vec<u8>>,
-}
-
-/// ToneHelper's aggressiveness for a picture under `AllOnTree1` (`toneHelper-default.dpi`, the
-/// CN-Enhanced path): the root splits the luma standard deviation at 1.0, and every picture above
-/// it lands on class 4, high (2). Below it (a blank frame) the tree ends in class 2 or 3; we take
-/// the flat branch, class 2, low (1) [INF: the luma is CNA's neutral histogram].
-fn tone_helper_aggr(lum: &[u32]) -> u8 {
-    let (mut n, mut s, mut s2) = (0f64, 0f64, 0f64);
-    for (i, &c) in lum.iter().enumerate() {
-        let (c, x) = (c as f64, i as f64);
-        n += c;
-        s += c * x;
-        s2 += c * x * x;
-    }
-    if n < 2.0 {
-        return 1;
-    }
-    let var = (s2 - s * s / n) / (n - 1.0);
-    if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
 }
 
 /// Compute analysis images for `crops` and optional `roll` in parallel, deduplicating identical
@@ -694,7 +699,10 @@ fn flesh_shifts(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> 
 /// histograms, then held by ContrastAdjust to the aggressiveness level's slope limits. Returns the
 /// tone scales and each frame's aggressiveness (1 low, 2 high). DRA or ContrastAdjust without its
 /// parameters is left out for every frame.
-fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
+///
+/// CNA measures the picture as the render will have it, less the noise reduction: balance, FUGC and lens falloff
+/// in ([`fugc::analysis_picture`]).
+fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], frames: &[FrameBalance]) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
     use rayon::prelude::*;
     let cna = cna::Cna::from_dpi(&read_dpi(&cna::cna_dpi(&env.repo))?)?;
     let off = |stage: &str, e: String| eprintln!("WARNING: OEM {stage} off ({e})");
@@ -710,11 +718,13 @@ fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Res
         range: Option<(i16, i16)>,
         held: bool,
     }
-    let one = |img: &Array3<i16>, s: &[f32; 3]| -> Result<Tone, String> {
-        let c = cna.analyze(img.view(), whole(s))?;
-        // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
-        // (userContrast is never set by Pakon, so 0: the tree decides).
-        let aggr = if c.elmo { 1 } else { tone_helper_aggr(&c.lum[..4096]) };
+    let (curve, falloff) = (film_curve(env), lens_falloff(env));
+    let one = |img: &Array3<i16>, s: &[f32; 3], f: &FrameBalance| -> Result<Tone, String> {
+        let curves = curve.as_ref().map(|k| k.curves(f.dmin, whole(s)));
+        let field = falloff.filter(|l| l.runs_at(f.exposure)).map(|l| l.field(img.dim().1, img.dim().0));
+        let fall = |x: usize, y: usize| field.as_ref().map_or(0, |l| l.analysis_at(x, y) as i32);
+        let c = cna.analyze(fugc::analysis_picture(img.view(), whole(s), curves.as_deref(), fall).view(), [0; 3])?;
+        let aggr = contrast::aggressiveness(&c.lum[..4096], c.elmo);
         let (mut lut, mut range, mut held) = (c.lut, None, false);
         if let Some(d) = &dra {
             let (l, r) = d.lut(&c.lum, &c.edge, &lut);
@@ -726,7 +736,7 @@ fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Res
         }
         Ok(Tone { lut: Box::new(lut.map(|v| v as f32)), aggr, range, held })
     };
-    let tones: Vec<Tone> = mapped_imgs.par_iter().zip(shifts).map(|(img, s)| one(img, s)).collect::<Result<_, String>>()?;
+    let tones: Vec<Tone> = mapped_imgs.par_iter().zip(shifts).zip(frames).map(|((img, s), f)| one(img, s, f)).collect::<Result<_, String>>()?;
 
     let ranges: Vec<String> = tones.iter().filter_map(|t| t.range).map(|r| format!("{r:?}")).collect();
     if !ranges.is_empty() {
@@ -805,7 +815,7 @@ pub fn oem_strip(
             Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
         }
     };
-    let out = colour::render_oem_scp(small, &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
+    let out = colour::render_stages(small, &o.negmat, &o.lut, &o.table, &colour::Stages { scp_luts: scp.as_deref(), bal: Some(&b), ..Default::default() }, None, grey);
     (out, bal)
 }
 
@@ -828,7 +838,8 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
             Some(d) => d.to_string(),
             None => sba::dpi_for(&dir, None, None, sba::SOURCE_NEGATIVE_35)?,
         };
-        let (mut shifts, scp) = sba::roll_balance(&dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
+        let (frames, scp) = sba::roll_balance(&dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
+        let mut shifts: Vec<[f32; 3]> = frames.iter().map(|f| f.shift.map(f32::from)).collect();
         // The analysis images as the balance saw them (after the SCP LUTs), mapped once for Flesh & AutoTone.
         let mapped_storage: Option<Vec<Array3<i16>>> = if env.flesh || env.cna {
             scp.as_ref().map(|l| {
@@ -846,7 +857,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
             }
         }
         let (tones, aggr) = if env.cna {
-            match auto_tone(env, mapped_imgs, &shifts) {
+            match auto_tone(env, mapped_imgs, &shifts, &frames) {
                 Ok((t, a)) => (Some(t), Some(a)),
                 Err(e) => {
                     eprintln!("WARNING: OEM CNA off ({e})");
@@ -856,7 +867,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         } else {
             (None, None)
         };
-        Ok(OemBalance { shifts, scp, tones, aggr })
+        Ok(OemBalance { shifts, frames, scp, tones, aggr })
     };
     match run() {
         Ok(s) => {
@@ -1359,6 +1370,10 @@ struct Renderer {
     citras: bool,
     /// High-aggressiveness frames through PFD ([`Env::pfd`]).
     pfd: bool,
+    /// Each frame's film base and exposure level ([`engine::SceneBalance::frames`]).
+    frames: Option<Vec<FrameBalance>>,
+    /// The engine's film curve ([`engine::Engine::fugc`]).
+    fugc: Option<fugc::Fugc>,
     /// The engine's lens falloff ([`engine::Engine::falloff`]).
     falloff: Option<colour::Falloff>,
     /// The engine's noise reduction ([`engine::Engine::nra`]).
@@ -1518,10 +1533,11 @@ impl Renderer {
             let roll_inner: Option<Vec<ArrayView3<u16>>> = roll.map(|r| r.iter().map(|c| measured(c.view(), req.measure_inset)).collect());
             balance = engine.balance(env, req, &inner, oem.as_ref(), roll_inner.as_deref());
         }
-        let engine::SceneBalance { shifts, scp_luts, tones, aggr } = balance;
+        let engine::SceneBalance { shifts, frames, scp_luts, tones, aggr } = balance;
         let roll_colour = req.colour_lock.or_else(|| shifts.as_ref().and_then(|s| mean_colour(s)));
         let falloff = if slide.is_none() { engine.falloff(env) } else { None };
-        let nra = if slide.is_none() { engine.nra(env) } else { None };
+        let fugc = if slide.is_none() { engine.fugc(env) } else { None };
+        let nra = if slide.is_none() { engine.nra(env, req.dx_film.as_ref().map_or(0, |f| f.iso)) } else { None };
         Ok(Renderer {
             engine,
             grey: req.film.grey(),
@@ -1542,6 +1558,8 @@ impl Renderer {
             aggr,
             citras: env.citras,
             pfd: env.pfd,
+            frames,
+            fugc,
             falloff,
             nra,
             tables: TableCache::new(),
@@ -2240,6 +2258,8 @@ mod tests {
             aggr: None,
             citras: false,
             pfd: false,
+            frames: None,
+            fugc: None,
             falloff: None,
             nra: None,
             psi3_ebp: false,

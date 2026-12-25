@@ -209,6 +209,26 @@ impl Settings {
     }
 }
 
+/// The aggressiveness of a frame's tone (`resolveContrastAggressiveNess`, `FUN_101049d0`): 1 low, 2 high. `lum`:
+/// CNA's histogram of the neutral; `elmo`: its ELMO test, which holds it low. Pakon never sets a user contrast,
+/// so ToneHelper's tree decides (`toneHelper-default.dpi`, `AllOnTree1`): a luma standard deviation over 1.0 is
+/// class 4, high. Under it (a blank frame) the tree goes on to classes 2 and 3; we take 2, low [INF]. The tree
+/// has no test on the exposure level, though Ansel hands it that.
+pub fn aggressiveness(lum: &[u32], elmo: bool) -> u8 {
+    let (mut n, mut s, mut s2) = (0f64, 0f64, 0f64);
+    for (i, &c) in lum.iter().enumerate() {
+        let (c, x) = (c as f64, i as f64);
+        n += c;
+        s += c * x;
+        s2 += c * x * x;
+    }
+    if elmo || n < 2.0 {
+        return 1;
+    }
+    let var = (s2 - s * s / n) / (n - 1.0);
+    if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

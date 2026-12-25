@@ -459,7 +459,7 @@ const PASS1_STATS: [u16; 22] = [0x38, 0, 0, 0, 0, 0, 0, 0x3F, 0, 0, 0, 0, 0, 0, 
 
 impl Frame {
     fn new(samples: Samples, dmin: [i16; 3]) -> Frame {
-        Frame { samples, work: Work { dmin, textured: vec![false; SAMPLES], features: vec![0; FEATURES] }, dmin }
+        Frame { samples, work: Work { dmin, textured: vec![false; SAMPLES], features: vec![0; FEATURES] }, dmin, exposure: 0.0 }
     }
 }
 
@@ -469,6 +469,8 @@ pub struct Frame {
     pub(super) work: Work,
     /// The frame's film base, lowered to the roll's in pass 2.
     dmin: [i16; 3],
+    /// How far the frame's density is over the film's aim, once balanced: see [`FrameBalance::exposure`].
+    exposure: f32,
 }
 
 /// The pcode program with the features the port fills in.
@@ -560,10 +562,9 @@ impl Balance {
     }
 
     /// The shift of a frame on its own, without a roll.
-    pub fn alone(&self, img: ArrayView3<i16>, dmin: Option<[i64; 3]>) -> Result<[i16; 3], String> {
-        let mut f = self.frame(img, dmin)?;
-        self.find_texture(&mut f)?;
-        self.balance(&mut f, None)
+    fn alone(&self, f: &mut Frame) -> Result<[i16; 3], String> {
+        self.find_texture(f)?;
+        self.balance(f, None)
     }
 
     fn balance(&self, f: &mut Frame, fos: Option<&Fos>) -> Result<[i16; 3], String> {
@@ -580,6 +581,8 @@ impl Balance {
             [pcwf, format, -1, -1, -1, 0, ix_pcwf, non_flash, self.pcode.param(0x27)?, self.pcode.param(0x28)?, 1 + known as i32, 0, 0];
         x[SETTINGS..].copy_from_slice(&settings);
         let density = self.pcode.density(x)?;
+        // `FUN_102aece0`'s end (`0x102aebd0`): in half steps.
+        f.exposure = 0.5 * div_round(density * 1190, 170_000) as f32;
         let [gm, ill] = self.grey(f, fos, density)?;
         let grey = [density, gm, ill];
         Ok(self.preference(std::array::from_fn(|c| (self.aim[N + c] + grey[c]) as i16)))
@@ -829,6 +832,18 @@ impl Balance {
 
 // -- rolls --------------------------------------------------------------------------
 
+/// One frame's scene balance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameBalance {
+    /// The RPD shift, R, G, B.
+    pub shift: [i16; 3],
+    /// The film base (RPD) of the last round of the balance: FUGC's ([`super::fugc`]).
+    pub dmin: [i16; 3],
+    /// Ansel's exposure level, in half steps: how much denser than the film's aim the frame is, before the
+    /// SCP LUTs. The lens falloff is left out of frames far from normal by it.
+    pub exposure: f32,
+}
+
 /// One roll's scene balance, frame by frame: the roll stage (FOS over
 /// the first `maxFramesToFos` roll frames) runs once, then each frame's
 /// shift costs one pass 1 + pass 2. With fewer than `mff` roll frames each
@@ -875,25 +890,38 @@ impl RollBalance {
 
     /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
     pub fn shift(&self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
+        Ok(self.frame(frame)?.shift)
+    }
+
+    /// The frame's whole balance for its analysis image (before the SCP LUTs).
+    pub fn frame(&self, frame: ArrayView3<i16>) -> Result<FrameBalance, String> {
         let mapped = self.scp.as_ref().map(|l| scp::apply(frame, l));
         let second = self.round(mapped.as_ref().map_or_else(|| frame.view(), |m| m.view()), self.dmin, self.fos.as_ref())?;
         Ok(match (&self.before, &self.scp) {
             _ if !self.combine => second,
-            (Some((dmin, fos)), Some(luts)) => scp::combine(self.round(frame, *dmin, Some(fos))?, second, luts),
+            (Some((dmin, fos)), Some(luts)) => {
+                let first = self.round(frame, *dmin, Some(fos))?;
+                FrameBalance { shift: scp::combine(first.shift, second.shift, luts), dmin: second.dmin, exposure: first.exposure }
+            }
             // No LUTs, so both rounds are equal; the DLL still puts the shift together, which rounds it.
-            _ => scp::combine(second, second, &scp::identity()),
+            _ => FrameBalance { shift: scp::combine(second.shift, second.shift, &scp::identity()), ..second },
         })
     }
 
-    fn round(&self, frame: ArrayView3<i16>, dmin: Option<[i64; 3]>, fos: Option<&Fos>) -> Result<[i16; 3], String> {
-        match fos {
-            None => self.balance.alone(frame, dmin),
-            Some(fos) => self.balance.pass2(&mut self.balance.pass1(frame, dmin)?, fos),
-        }
+    fn round(&self, frame: ArrayView3<i16>, dmin: Option<[i64; 3]>, fos: Option<&Fos>) -> Result<FrameBalance, String> {
+        let mut f = self.balance.frame(frame, dmin)?;
+        let shift = match fos {
+            None => self.balance.alone(&mut f)?,
+            Some(fos) => {
+                f = self.balance.first(f)?;
+                self.balance.pass2(&mut f, fos)?
+            }
+        };
+        Ok(FrameBalance { shift, dmin: f.dmin, exposure: f.exposure })
     }
 }
 
-/// Per-frame RPD shifts for analysis images (12-bit RPD, landscape), balanced
+/// Per-frame balances for analysis images (12-bit RPD, landscape), balanced
 /// against `roll` (the whole roll's analysis images; default the frames), and
 /// the roll's SCP LUTs when that stage ran. The OEM balances against the
 /// roll, not the frames picked. `dir`: `oem/ansel/sba`; `dpi`: a file of its `SbaDPI`.
@@ -904,8 +932,8 @@ pub fn roll_balance(
     roll: Option<&[Array3<i16>]>,
     dmin: Option<[i64; 3]>,
     scp: Option<&ScpParams>,
-) -> Result<(Vec<[f32; 3]>, Option<ScpLuts>), String> {
+) -> Result<(Vec<FrameBalance>, Option<ScpLuts>), String> {
     let rb = RollBalance::new(Balance::new(dir, dpi)?, roll.unwrap_or(frames), dmin, scp)?;
-    let shifts = frames.iter().map(|f| rb.shift(f.view()).map(|s| s.map(f32::from))).collect::<Result<_, _>>()?;
-    Ok((shifts, rb.scp))
+    let out = frames.iter().map(|f| rb.frame(f.view())).collect::<Result<_, _>>()?;
+    Ok((out, rb.scp))
 }

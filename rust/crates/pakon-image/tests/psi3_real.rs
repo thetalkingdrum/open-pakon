@@ -1,5 +1,5 @@
-//! PSI 3's scene balance (`ansel::sba`, `ansel::scp`, `ansel::flesh`), and Premium Color Path's tone curves
-//! (`ansel::cna`, `ansel::dra`, `ansel::contrast`), against the real `PakonIMAu.dll` run through its own Ansel
+//! PSI 3's scene balance (`ansel::sba`, `ansel::scp`, `ansel::flesh`), Premium Color Path's tone curves
+//! (`ansel::cna`, `ansel::dra`, `ansel::contrast`) and the balanced pictures (`colour::Stages`), against the real `PakonIMAu.dll` run through its own Ansel
 //! workflow (`PIAnselStartNewRoll` ... `PIAnselAnalyzeRoll`). Set `PAKON_PSI3_REAL` to the captures' folder, one
 //! folder in it per roll; without it the test does nothing. A roll's folder holds what the DLL was given
 //! (`roll.txt`, `frame_NN.u16`) and `log.txt`, what it worked out, with its tables in the files that names.
@@ -9,7 +9,10 @@
 use std::path::Path;
 
 use ndarray::Array3;
-use pakon_image::ansel::{cna, contrast, dpi::read_dpi, dra, flesh, sba, scp};
+use pakon_image::ansel::{cna, contrast, dpi::read_dpi, dra, flesh, fugc, sba, scp};
+use pakon_image::colour::{Balance, Falloff, Stages, ToneScale};
+use pakon_image::film::ProdTable;
+use pakon_image::nra::Nra;
 
 /// FNV-1a over a picture's samples, as `log.txt` names pictures.
 fn hash(img: &Array3<i16>) -> u32 {
@@ -35,6 +38,13 @@ fn curve(path: &Path) -> Box<[u16; 4096]> {
     u16s(path).into_boxed_slice().try_into().unwrap()
 }
 
+/// The lens falloff as `pakon-roll` reads it.
+fn lens_falloff(repo: &Path) -> Falloff {
+    let d = read_dpi(&repo.join("oem/ansel/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi")).unwrap();
+    let get = |k: &str| d[k][0].parse::<f32>().unwrap();
+    Falloff { scale: get("scale"), max: get("max"), stops: get("stops"), levels: [get("exposure_min"), get("exposure_max")] }
+}
+
 /// Ours against the DLL's for one roll: what differs, and how many (frames, skin shifts, tone curves) were compared.
 fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
     let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
@@ -57,9 +67,8 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
     let dpi = sba::dpi_for(&folder, Some(product as i32), Some(generation as i32), sba::SOURCE_NEGATIVE_35).unwrap();
     let own = dir.join("SCPLut.dpi");
     let params = scp::ScpParams::read(&if own.is_file() { own } else { scp::scp_dpi(&folder) }).unwrap();
-    let (shifts, luts) = sba::roll_balance(&folder, &pictures, &dpi, None, Some([r, g, b]), Some(&params)).unwrap();
-    let whole = |s: Vec<[f32; 3]>| -> Vec<[i16; 3]> { s.iter().map(|s| s.map(|v| v as i16)).collect() };
-    let shifts = whole(shifts);
+    let (balance, luts) = sba::roll_balance(&folder, &pictures, &dpi, None, Some([r, g, b]), Some(&params)).unwrap();
+    let shifts: Vec<[i16; 3]> = balance.iter().map(|b| b.shift).collect();
     let (first, _) = sba::roll_balance(&folder, &pictures, &dpi, None, Some([r, g, b]), None).unwrap();
 
     let mut wrong = Vec::new();
@@ -84,7 +93,7 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
     // The balance runs on the pictures as given, and again after the SCP LUTs. This is the first round.
     let real: Vec<[i16; 3]> = lines("pref").map(|l| shorts(field(l, "shift"))).collect();
     assert_eq!(real.len(), 2 * frames);
-    for (k, (real, ours)) in real.iter().zip(&whole(first)).enumerate() {
+    for (k, (real, ours)) in real.iter().zip(first.iter().map(|b| &b.shift)).enumerate() {
         if real != ours {
             wrong.push(format!("first round's shift of frame {}: ours {ours:?}, the DLL's {real:?}", k + 1));
         }
@@ -94,6 +103,8 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
     // LUTs) says which frame it is.
     let mapped: Vec<Array3<i16>> = pictures.iter().map(|p| luts.as_ref().map_or_else(|| p.clone(), |l| scp::apply(p.view(), l))).collect();
     let hashes: Vec<u32> = mapped.iter().map(hash).collect();
+    let curve_of_film = fugc::Fugc::read(&fugc::fugc_dir(repo)).unwrap();
+    let (mut curves, mut total) = (vec![None; frames], vec![[0i16; 3]; frames]);
     let skin = flesh::Flesh::read(&flesh::flesh_dir(repo)).unwrap();
     let files: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("  -> file=")).collect();
     assert_eq!((lines("flesh").count(), files.len()), (frames, frames));
@@ -108,6 +119,10 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
         if shift != shifts[k] {
             wrong.push(format!("shift of frame {}: ours {:?}, the DLL's {shift:?}", k + 1, shifts[k]));
         }
+        let exposure = f32::from_bits(u32::from_str_radix(field(l, "f"), 16).unwrap());
+        if exposure != balance[k].exposure {
+            wrong.push(format!("exposure level of frame {}: ours {}, the DLL's {exposure}", k + 1, balance[k].exposure));
+        }
         let bytes = std::fs::read(dir.join(file)).unwrap();
         let f = |i: usize| f64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap());
         let s = |i: usize| i16::from_le_bytes([bytes[0x30 + 2 * i], bytes[0x31 + 2 * i]]);
@@ -116,22 +131,45 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
         if ours != real {
             wrong.push(format!("skin of frame {}: ours {ours:?}, the DLL's {real:?}", k + 1));
         }
+        let moved: [i16; 3] = std::array::from_fn(|c| shift[c] + real.shift[c]);
+        curves[k] = Some(curve_of_film.curves(balance[k].dmin, moved));
+        total[k] = moved;
         compared[1] += 1;
     }
+    // The film base each frame's last round took.
+    let bases: Vec<[i16; 3]> = lines("sba").map(|l| shorts(field(l, "dmin"))).collect();
+    for (k, (real, ours)) in bases[bases.len() - frames..].iter().zip(&balance).enumerate() {
+        if *real != ours.dmin {
+            wrong.push(format!("film base of frame {}: ours {:?}, the DLL's {real:?}", k + 1, ours.dmin));
+        }
+    }
+    let falloff = lens_falloff(repo);
 
-    // Premium Color Path (mode 2): CNA, DRA and ContrastAdjust. CNA's picture has the shifts in it already, and
-    // the DLL's noise reduction and lens falloff.
+    // Premium Color Path (mode 2): CNA, DRA and ContrastAdjust. CNA's picture has the shifts in it already,
+    // and FUGC and the lens falloff.
     let n = if mode == 2 { frames } else { 0 };
     assert_eq!([lines("cna").count(), lines("dra").count(), lines("contrast").count()], [n; 3]);
     let tone = cna::Cna::from_dpi(&read_dpi(&cna::cna_dpi(repo)).unwrap()).unwrap();
     let range = dra::Dra::from_dpi(&read_dpi(&dra::dra_dpi(repo)).unwrap()).unwrap();
     let limits = contrast::Settings::from_dpi(&read_dpi(&contrast::contrast_dpi(repo)).unwrap()).unwrap();
+    let mut tones = Vec::new();
     for (k, ((c, d), s)) in lines("cna").zip(lines("dra")).zip(lines("contrast")).enumerate() {
         let picture = u16s(&dir.join(field(c, "infile"))).into_iter().map(|v| v as i16).collect();
         let picture = Array3::from_shape_vec((h, w, 3), picture).unwrap();
+        let field_of = falloff.runs_at(balance[k].exposure).then(|| falloff.field(w, h));
+        let fall = |x: usize, y: usize| field_of.as_ref().map_or(0, |f| f.analysis_at(x, y) as i32);
+        let ours = fugc::analysis_picture(mapped[k].view(), total[k], curves[k].as_deref(), fall);
+        let n = ours.iter().zip(&picture).filter(|(a, b)| a != b).count();
+        if n > 0 {
+            wrong.push(format!("CNA's picture of frame {}: {n} values", k + 1));
+        }
         let ours = tone.analyze(picture.view(), shorts(field(c, "shifts"))).unwrap();
         if ours.lut != curve(&dir.join(field(c, "file"))) || ours.elmo != (field(c, "elmo") == "1") {
             wrong.push(format!("CNA of frame {}", k + 1));
+        }
+        let aggr = contrast::aggressiveness(&ours.lum[..4096], ours.elmo);
+        if aggr.to_string() != field(s, "aggr") {
+            wrong.push(format!("aggressiveness of frame {}: ours {aggr}, the DLL's {}", k + 1, field(s, "aggr")));
         }
         let (after, clip) = range.lut(&ours.lum, &ours.edge, &ours.lut);
         if after != curve(&dir.join(field(s, "infile"))) || format!("{},{}", clip.0, clip.1) != field(d, "range") {
@@ -141,7 +179,31 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
         if held != curve(&dir.join(field(s, "file"))) {
             wrong.push(format!("ContrastAdjust of frame {}", k + 1));
         }
+        tones.push((Box::new(held.map(f32::from)), aggr));
         compared[2] += 1;
+    }
+
+    // The balanced pictures, which `rpd.pf` takes.
+    let iso = ProdTable::read(&ProdTable::path(repo)).lookup(product as i32, generation as i32).map_or(0, |f| f.iso);
+    let nra = Nra::load(&repo.join("oem/ansel"), iso).unwrap();
+    for (k, picture) in pictures.iter().enumerate() {
+        let bal = Balance { gain: [1.0; 3], offset: total[k].map(f32::from) };
+        let stages = Stages {
+            nra: Some(&nra),
+            scp_luts: luts.as_deref(),
+            bal: Some(&bal),
+            fugc: curves[k].as_deref(),
+            falloff: falloff.runs_at(balance[k].exposure).then_some(&falloff),
+            tone: tones.get(k).map(|(t, aggr)| if *aggr < 2 { ToneScale::Ast(t) } else { ToneScale::Pfd(t) }),
+        };
+        let ours = stages.apply(picture.iter().map(|&v| v as u16).collect(), w, h);
+        let real = u16s(&dir.join(format!("out_{:02}.u16", k + 1)));
+        assert_eq!(real.len(), 3 * w * h);
+        let off: Vec<f32> = (0..3 * w * h).map(|i| (ours[i / (3 * w)][i % (3 * w)] - real[(i % 3 * h + i / (3 * w)) * w + i / 3 % w] as f32).abs()).filter(|&d| d != 0.0).collect();
+        if !off.is_empty() {
+            let mean = off.iter().sum::<f32>() / real.len() as f32;
+            wrong.push(format!("picture of frame {}: {} values, {mean:.3} on average, {} at most", k + 1, off.len(), off.iter().fold(0.0f32, |a, &b| a.max(b))));
+        }
     }
     (wrong, compared)
 }
