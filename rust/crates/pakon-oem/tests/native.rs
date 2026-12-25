@@ -481,7 +481,7 @@ fn flesh(fpu53: bool) {
         f.fpu53().unwrap();
     }
     let mut r = Rng(21);
-    let (mut shifted, mut none, mut few) = (0, 0, 0);
+    let (mut shifted, mut none, mut few, mut at_limit, mut under) = (0, 0, 0, 0, 0);
     for (i, img) in pictures.iter().enumerate() {
         let shifts: [i16; 3] = if i % 4 == 0 { [0; 3] } else { std::array::from_fn(|_| r.range(-400.0, 400.0) as i16) };
         // Other sizes too.
@@ -491,17 +491,21 @@ fn flesh(fpu53: bool) {
             _ => img.view(),
         };
         let img = img.as_standard_layout();
-        let want = f.analyze(img.view(), shifts).unwrap();
-        let got = ours.analyze(img.view(), shifts).unwrap();
-        let what = format!("picture {i} {:?}, fpu53 {fpu53}", img.dim());
+        // The limit is -4: some frames under it, some at it.
+        let exposure = [0.0, -4.0, -4.5, 1.5, -3.5][i % 5];
+        let want = f.analyze(img.view(), shifts, exposure).unwrap();
+        let got = ours.analyze(img.view(), shifts, exposure).unwrap();
+        let what = format!("picture {i} {:?}, exposure level {exposure}, fpu53 {fpu53}", img.dim());
         assert_eq!((got.shift, got.weight, got.fraction), (want.shift, want.weight, want.fraction), "{what}: {got:?} against {want:?}");
         assert!((got.mean - want.mean).abs() < 1e-9, "{what}: mean {} against {}", got.mean, want.mean);
         shifted += (want.shift != [0; 3]) as u32;
         none += (want.weight == 0.0) as u32;
-        few += (want.weight != 0.0 && want.shift == [0; 3]) as u32;
+        few += (want.weight != 0.0 && want.shift == [0; 3] && exposure != -4.5) as u32;
+        at_limit += (exposure == -4.0 && want.shift != [0; 3]) as u32;
+        under += (exposure == -4.5 && want.fraction > 0.1) as u32;
     }
     eprintln!("fpu53 {fpu53}: {shifted} shifted, {none} without skin, {few} with too little");
-    assert!(shifted > 20 && none > 0 && few > 0, "a branch no picture reached");
+    assert!(shifted > 20 && none > 0 && few > 0 && at_limit > 0 && under > 0, "a branch no picture reached");
 }
 
 #[test]

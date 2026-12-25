@@ -411,6 +411,13 @@ embedded in `pakon-image` (`assets/rpd.srgb52.u8`). It is applied
 trilinearly, so the output keeps 16-bit precision even though each node is
 8-bit. No auto-levels follow.
 
+PSI 3 itself makes the sRGB in `PIColorAdjustPlanar` (`0x10013bc0`): `rpd.pf`, then `unity.pf` (or a saturation /
+tone profile), then `srgb.pf`, through Kodak's own colour engine, to 8 bits. Run on the DLL's balanced pictures with every slider
+at 0 (`tests/psi3_real.rs` prints it), our table is about 1 level of 255 off on an ordinary picture and 3 on
+the worst (a deep blue sky). The big gaps, 20 to 40 levels of red, are blues and cyans that sRGB does not hold or barely
+holds: Kodak's red goes to 0, ours stays above. A 52³ table made of Kodak's own output is nearer (0.4 to 0.6 and 2.0), and
+PSI 2.4's `cmm65_u8.u8` is nearer on pictures but further over all colours. Neither is used.
+
 ### Film types [C]
 
 | App film | TLB.dll type | Scan | Decode |
@@ -727,9 +734,9 @@ Color Adjust sliders; which `SAV_*` flags it sends was not traced.
 | Use low resolution buffer | `0x08` | saves from the preview-sized buffer | none (exports are full size) |
 
 Without `0x20` the RPD picture only goes through `PIScaleAndRotatePlanar` (`FUN_10023560`). Standard
-or Premium is not a save option: it is the scan flag `SCAN_UsePremiumColorPath` (`0x100000`). Not traced:
-where the RPD-to-sRGB step (`rpd.pf`) happens in each case, and why the scene-balance box is labelled
-8-bit sRGB.
+or Premium is not a save option: it is the scan flag `SCAN_UsePremiumColorPath` (`0x100000`). The RPD-to-sRGB
+step (`rpd.pf`) is `PIColorAdjustPlanar`, whose output is 8-bit. Not traced: what a save without `0x40` does for it, and
+why the scene-balance box is labelled 8-bit sRGB.
 
 ## Per-picture adjustments [C]
 
@@ -893,7 +900,8 @@ being the scan request's option word (`this + 0x300`, set at TLB `+0x32128`). Th
 (`$UsePremiumColorPath = False`). So a default PSI 3 scan has no AutoTone stage at all: its tone is SBA + SCP
 and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Every Standard stage that changes
 the picture is now modelled (filmLut changes nothing; NRA, flesh, FUGC and falloff are below) and matches the
-real DLL pixel for pixel on whole rolls (`tests/psi3_real.rs`). Not checked against an OEM scan from TLX yet.
+real DLL pixel for pixel on whole rolls and on full-size frames (`tests/psi3_real.rs`; through our whole export,
+`psi3_exports_match_the_real_dll` in `pakon-roll`), up to the sRGB step (above). Not checked against an OEM scan from TLX yet.
 
 **NRA [C] (on; `PAKON_OEM_NRA=0` turns it off).** PSI 3's noise reduction, the first stage of the transform
 group: `exportNoise` (`FUN_101124e0`) appends it before the colour LUTs (filmLut, SCP, flesh, SBA), FUGC,
@@ -936,8 +944,9 @@ anything else reads them (CNA included). It corrects brightness, not colour.
   weighting (`FUN_10271bc0`, `axialProb`, `clipAmount`) then give each pixel a belief, 0..255; above 20 it counts.
 - Shift: `-(mean - fleshNeutralAim) * frontLitBeta` (`backLitBeta` below the aim), with `fleshNeutralAim =
   2740` and both betas 0.69, rounded through the DLL's own steps. Zero when the skin covers less than
-  `fleshCountThresh` (0.625 %) of the picture. The file also has an `exposureLimit` of -4; the analysis core has no test on it that we
-  found, and our port, without one, agrees with the DLL on a frame of level -4.5.
+  `fleshCountThresh` (0.625 %) of the picture, or when the frame's exposure level (the lens falloff's, below) is under
+  `exposureLimit`, -4.0; at -4.0 it still runs. An earlier reading here, that nothing tests the limit, was wrong: the
+  DLL finds the skin of such a frame and gives it no shift (`dark-skin2`).
 - The 3D LUT (`ROMM_LST_SkinProb_041403_v5_pack`) and the Bayes net (`skinSBA.bn`) are for the advanced path
   and debug images only; they are not used.
 
@@ -973,11 +982,12 @@ dark corners of flash pictures greyer.
 
 **FUGC [C] (on; `PAKON_OEM_FUGC=0` turns it off).** Film under-exposure gamma correction, between the shift and the
 falloff (`AnsFugcCapabilityImpl`, `FUN_101fc370`; LUT `FUN_101f82c0`). Its ranges are switched off
-(`fugc-defaultParams.dpi`, all multipliers 0), but the curve itself, `NoShift_fugc-generic0225.lut` for every film,
-is not a straight line: it pulls codes near the film base down, by up to 205 at the very bottom, and leaves normal
+(`fugc-defaultParams.dpi`, all multipliers 0), but the curve itself is not a straight line: it pulls codes near the film base down, by up to 205 at the very bottom, and leaves normal
 exposure alone. Per channel it is laid so that its `aTableDmin` falls on the frame's film base (the last balance
 round's, plus the frame's shift). If the film base of any channel is under a fifth or over twice `aFilmAimDmin`, the aim
-(500 / 1000 / 1000) is used for all three. Deep shadows get darker. `ansel::fugc`; not in the preview strip, nor for
+(500 / 1000 / 1000) is used for all three. Deep shadows get darker. The curve is the same for every film: the settings say `mode = RGB`, and that mode's map,
+`fugc-rgb-lutMap.map`, has one line, contrast 2.25 = `NoShift_fugc-generic0225.lut`. (The other two maps go by product and
+speed and are not used; captures at ISO 200, 400 and 800 agree.) `ansel::fugc`; not in the preview strip, nor for
 photos opened from a folder, which have no film base on this scale.
 
 **Premium Color Path: what is ported [C for the code read].** In the PSI 3 Premium engine (the page's colour engine list, `psi3premium`), or in PSI 3 with `PAKON_OEM_CNA=1`, the PSI 3
