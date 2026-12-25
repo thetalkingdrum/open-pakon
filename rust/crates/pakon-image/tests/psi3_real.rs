@@ -153,6 +153,11 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
     let tone = cna::Cna::from_dpi(&read_dpi(&cna::cna_dpi(repo)).unwrap()).unwrap();
     let range = dra::Dra::from_dpi(&read_dpi(&dra::dra_dpi(repo)).unwrap()).unwrap();
     let limits = contrast::Settings::from_dpi(&read_dpi(&contrast::contrast_dpi(repo)).unwrap()).unwrap();
+    // tree.txt: a line per frame, the bits of the six measures.
+    let measures: Vec<[f32; 6]> = std::fs::read_to_string(dir.join("tree.txt")).map_or_else(|_| Vec::new(), |t| {
+        t.lines().map(|l| l.split(' ').map(|v| f32::from_bits(u32::from_str_radix(v, 16).unwrap())).collect::<Vec<_>>().try_into().unwrap()).collect()
+    });
+    assert!(measures.is_empty() || measures.len() == frames, "{}: tree.txt", dir.display());
     let mut tones = Vec::new();
     for (k, ((c, d), s)) in lines("cna").zip(lines("dra")).zip(lines("contrast")).enumerate() {
         let picture = u16s(&dir.join(field(c, "infile"))).into_iter().map(|v| v as i16).collect();
@@ -175,6 +180,15 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
         let aggr = contrast::aggressiveness(&ours.lum[..4096], &ours.edge[..4096], &after, ours.elmo);
         if aggr.to_string() != field(s, "aggr") {
             wrong.push(format!("aggressiveness of frame {}: ours {aggr}, the DLL's {}", k + 1, field(s, "aggr")));
+        }
+        // ToneHelper's own measures, in the captures that have them.
+        if let Some(real) = measures.get(k) {
+            let m = contrast::Measures::new(&ours.lum[..4096], &ours.edge[..4096], &after);
+            let ours = [m.sigma, m.skew, m.lum_high, m.lum_total, m.edge_low, m.edge_total];
+            // any NaN is as good as another
+            if ours.iter().zip(real).any(|(a, b)| a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan())) {
+                wrong.push(format!("ToneHelper's measures of frame {}: ours {ours:?}, the DLL's {real:?}", k + 1));
+            }
         }
         let (held, _) = limits.constrain(&after, field(s, "ucp").parse().unwrap(), field(s, "aggr").parse().unwrap());
         if held != curve(&dir.join(field(s, "file"))) {

@@ -66,7 +66,7 @@ impl Fugc {
     pub fn curves(&self, dmin: [i16; 3], shift: [i16; 3]) -> Box<Curves> {
         let far = |c: usize| {
             let (d, aim) = (dmin[c] as f64, self.aim_dmin[c] as f64);
-            d < 0.2f32 as f64 * aim || d > 2.0 * aim
+            d < 0.2 * aim || d > 2.0 * aim
         };
         let base = if (0..3).any(far) { self.aim_dmin } else { dmin.map(i32::from) };
         let mut out: Box<Curves> = Box::new([[0; 4096]; 3]);
@@ -111,6 +111,16 @@ mod tests {
 
     fn shipped() -> Fugc {
         Fugc::read(&fugc_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))).unwrap()
+    }
+
+    /// A film base under a fifth of the aim, or over twice it, gives way to the aim; exactly at either it stands.
+    #[test]
+    fn the_film_base_may_be_a_fifth_to_twice_the_aim() {
+        let f = shipped();
+        let aim = f.curves([500, 1000, 1000], [0; 3]);
+        for (dmin, stands) in [([100, 200, 200], true), ([99, 200, 200], false), ([1000, 2000, 2000], true), ([1000, 2001, 2000], false)] {
+            assert_eq!(f.curves(dmin, [0; 3]) != aim, stands, "{dmin:?}");
+        }
     }
 
     #[test]
