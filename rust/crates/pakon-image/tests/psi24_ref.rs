@@ -2,6 +2,8 @@
 //! output) and checks the mean absolute error. Set `PAKON_PSI24_REF` to the
 //! reference's `1.look` folder (needs `psiNN.raw`, `scp_lut.u16`,
 //! `lookNN.rgb`); skipped otherwise.
+use ndarray::Array3;
+use pakon_image::ansel::kcdfs::{kcdfs_dir, Kcdfs};
 use pakon_image::{ebp::Gamma, psi24};
 
 const SH: [[f32; 3]; 4] = [[714.0, 312.0, -101.0], [562.0, 162.0, -236.0], [796.0, 405.0, 3.0], [810.0, 434.0, 45.0]];
@@ -36,5 +38,25 @@ fn reference_frames_match_the_real_dll() {
         }
         let mae = sum / (3 * w * h) as f64;
         assert!(mae < MAX_MAE[f - 1], "frame {f}: MAE {mae}");
+    }
+}
+
+#[test]
+fn kcdfs_matches_the_real_dll_on_1_look() {
+    let Ok(dir) = std::env::var("PAKON_PSI24_REF") else { return };
+    let (w, h) = (250usize, 375usize);
+    let thumbs: Vec<Array3<i16>> = (1..=4)
+        .map(|f| {
+            let v = u16s(&format!("{dir}/thumb0{f}.raw"));
+            assert_eq!(v.len(), 3 * w * h);
+            Array3::from_shape_fn((h, w, 3), |(y, x, c)| v[(c * h + y) * w + x] as i16)
+        })
+        .collect();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let ours = Kcdfs::new(&kcdfs_dir(&repo)).unwrap().balance(&thumbs, None, [467, 804, 1125], true).unwrap();
+    let luts: Vec<u16> = ours.scp_luts.unwrap().iter().flatten().copied().collect();
+    assert_eq!(luts, u16s(&format!("{dir}/scp_lut.u16")), "SCP LUTs");
+    for (f, (got, want)) in ours.shifts.iter().zip(&SH).enumerate() {
+        assert_eq!(got, want, "frame {}", f + 1);
     }
 }
