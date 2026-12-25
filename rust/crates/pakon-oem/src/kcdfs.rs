@@ -543,6 +543,9 @@ pub struct Kcdfs {
     e: Emulator,
     pcode: u32,
     sfs: u32,
+    /// Bump heap top after initialization (`pcode`, `sfs`); per-chunk and per-stage
+    /// scratch is rewound here so large rolls do not exhaust the 256 MB heap.
+    heap_mark: u32,
 }
 
 impl Kcdfs {
@@ -578,7 +581,8 @@ impl Kcdfs {
         e.write(G_GEOMETRY, &le_u32s(&geom))?;
         e.write(G_MINDMIN, &le_i16s(&mindmin))?;
 
-        Ok(Kcdfs { e, pcode, sfs })
+        let heap_mark = e.uc.get_data().ansel().heap();
+        Ok(Kcdfs { e, pcode, sfs, heap_mark })
     }
 
     /// Run at Windows' x87 precision (the parity tests).
@@ -810,6 +814,7 @@ impl Kcdfs {
         let mut scp_luts = None;
 
         if do_scp_pass {
+            self.e.uc.get_data_mut().ansel_mut().set_heap(self.heap_mark);
             self.zero_fos_globals()?;
             let mut slots = Vec::with_capacity(working.len().min(40));
             for f in working.iter().take(40) {
@@ -839,6 +844,7 @@ impl Kcdfs {
         // Stage 2: final per-frame shifts in batches of up to 40 (matching TLB.dll 10034870).
         let mut all_shifts = Vec::with_capacity(working.len());
         for chunk in working.chunks(40) {
+            self.e.uc.get_data_mut().ansel_mut().set_heap(self.heap_mark);
             self.zero_fos_globals()?;
             let mut slots = Vec::with_capacity(chunk.len());
             for f in chunk {
@@ -887,6 +893,7 @@ impl Kcdfs {
         };
 
         if do_scp_pass {
+            self.e.uc.get_data_mut().ansel_mut().set_heap(self.heap_mark);
             self.zero_fos_globals()?;
             let mut slots = Vec::with_capacity(roll_work.len());
             for f in &roll_work {
@@ -904,6 +911,7 @@ impl Kcdfs {
         }
 
         // Compute FOS over the roll (populates G_FOS_OUT), then balance each requested frame.
+        self.e.uc.get_data_mut().ansel_mut().set_heap(self.heap_mark);
         self.zero_fos_globals()?;
         let mut roll_slots = Vec::with_capacity(roll_work.len());
         for f in &roll_work {
@@ -926,6 +934,7 @@ impl Kcdfs {
 
         let pref_mode: u32 = if pref_flag { 5 } else { 0 };
         let pref_out = self.e.alloc(0x1A0, None)?;
+        let frame_mark = self.e.uc.get_data().ansel().heap();
         let mut used = vec![false; roll_slots.len()];
         let mut shifts = Vec::with_capacity(frame_work.len());
         for (i, f) in frame_work.iter().enumerate() {
@@ -945,7 +954,11 @@ impl Kcdfs {
             };
             let slot = match reused {
                 Some(s) => s,
-                None => self.step1(f.view(), cur_dmin)?,
+                None => {
+                    // above the roll's slots, which stay: only the last frame's scratch is given back
+                    self.e.uc.get_data_mut().ansel_mut().set_heap(frame_mark);
+                    self.step1(f.view(), cur_dmin)?
+                }
             };
             check(
                 self.e.call(
@@ -1049,5 +1062,51 @@ mod tests {
             }
             assert!(ours.iter().any(|lut| lut.iter().enumerate().any(|(i, &v)| v as usize != i)), "{p:?}: identity");
         }
+    }
+
+    /// A frame that is not one of the roll's prepared slots (here: a second copy) goes through `step1` after
+    /// them, and balances as it does in the roll.
+    #[test]
+    fn a_frame_balances_the_same_outside_the_roll() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let dll = default_dll(&root);
+        if !dll.is_file() {
+            eprintln!("skipped: no OEM DLL");
+            return;
+        }
+        let frame = |f: usize| {
+            let f = f as f32;
+            Array3::from_shape_fn((sba::KCDFS_H, sba::KCDFS_W, 3), |(y, x, c)| {
+                let (y, x) = (y as f32 / 250.0, x as f32 / 375.0);
+                let waves = 400.0 * (x * 5.0 + f).sin() * (y * 4.0 + f * 0.3).cos() + 150.0 * (x * 41.0 + f).sin() * (y * 37.0).cos();
+                let scene = 650.0 + f * 7.0 + waves + [120.0, 0.0, 90.0][c] * (x * 9.0 + f * 1.7).sin();
+                ([350.0, 750.0, 1000.0][c] + scene.max(0.0)) as i16
+            })
+        };
+        let roll: Vec<_> = (30..42).map(frame).collect();
+        let twice: Vec<_> = roll.iter().chain(&roll).cloned().collect();
+        let new = || Kcdfs::new(&dll, &kcdfs_dir(&root), [0, 0, 0]).unwrap();
+        let want = new().balance_roll(&roll, [350, 750, 1000], true, false).unwrap().shifts;
+        let got = new().balance_frames(&twice, Some(&roll), [350, 750, 1000], true, false).unwrap().shifts;
+        assert_eq!(got[..12], want, "the roll's slots");
+        assert_eq!(got[12..], want, "prepared again");
+    }
+
+    #[test]
+    fn balance_roll_handles_large_roll_without_heap_exhaustion() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let dll = default_dll(&root);
+        if !dll.is_file() {
+            eprintln!("skipped: no OEM DLL");
+            return;
+        }
+        let mut k = Kcdfs::new(&dll, &kcdfs_dir(&root), [0, 0, 0]).unwrap();
+        let base = Array3::from_shape_fn((sba::KCDFS_H, sba::KCDFS_W, 3), |(y, x, c)| {
+            (600 + c as i32 * 300 + ((x + y) % 50) as i32 * 10) as i16
+        });
+        let frames = vec![base; 450];
+        let res = k.balance_roll(&frames, [350, 750, 1000], true, false).unwrap();
+        assert_eq!(res.shifts.len(), 450);
+        assert!(res.shifts.iter().all(|&s| s == res.shifts[0]));
     }
 }
