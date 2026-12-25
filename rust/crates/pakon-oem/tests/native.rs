@@ -123,7 +123,7 @@ fn balance(fpu53: bool) {
         let dmin = (i % 3 != 0).then(|| [r.range(100.0, 900.0) as i64, r.range(500.0, 1200.0) as i64, r.range(600.0, 1400.0) as i64]);
         let scp = (i % 2 == 0).then(|| {
             let mut p = oem_scp;
-            p.use_scp = true;
+            p.use_scp = i % 12 != 2; // off: no LUTs, but the shift is put together all the same
             if i % 4 == 0 {
                 p.offset_option = (r.next() % 3) as i16;
                 p.visual_weighting = r.next() % 2 == 0;
@@ -165,6 +165,42 @@ fn balance(fpu53: bool) {
     eprintln!("{frames} frames in {} rolls, {axes} with SCP LUTs, {failed} both refuse", rolls.len());
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
     assert!(axes > 0);
+}
+
+/// The final shift from both rounds, over all 16-bit shifts and any LUTs. Where the DLL would read before or
+/// past the LUTs' block the port does not follow it, so the first round's shifts stay clear of that.
+#[test]
+fn combined_shifts_match_the_dll() {
+    let (repo, dll) = (repo(), sba::default_dll(&repo()));
+    let mut s = sba::Sba::new(&dll, &sba::sba_dir(&repo), FILMS[0]).unwrap();
+    let mut r = Rng(0xC0B1);
+    let mut any = |lo: i32, hi: i32| (lo + (r.next() % (hi - lo + 1) as u64) as i32) as i16;
+    let mut spilled = 0;
+    for seed in 0..8 {
+        let mut luts = ansel::scp::identity();
+        if seed > 0 {
+            luts.iter_mut().flatten().for_each(|v| *v = any(0, 4095) as u16);
+        }
+        let shifts: Vec<[[i16; 3]; 2]> = (0..2500)
+            .map(|i| {
+                let far = i % 4 == 0;
+                let (lo, hi) = if far { (-32768, 32767) } else { (-1600, 1600) };
+                // The grey 1550 - shift: channel c's LUT starts 4096 c into the block of 3 * 4096.
+                let first = std::array::from_fn(|c| {
+                    let c = c as i32;
+                    let (from, to) = if far { (-4096 * c, 4096 * (3 - c) - 1) } else { (0, 4095) };
+                    1550 - any(from, to)
+                });
+                spilled += first.iter().any(|&v| !(0..=4095).contains(&(1550 - v as i32))) as u32;
+                [first, std::array::from_fn(|_| any(lo, hi))]
+            })
+            .collect();
+        let want = s.combine(&luts, &shifts).unwrap();
+        for (&[first, second], want) in shifts.iter().zip(want) {
+            assert_eq!(ansel::scp::combine(first, second, &luts), want, "LUTs {seed}, {first:?}, {second:?}");
+        }
+    }
+    assert!(spilled > 1000, "{spilled}");
 }
 
 /// FOS on rolls most of whose frames lie far from the film base's colour (4 moderate casts, 8 strong ones),

@@ -412,6 +412,13 @@ impl Sba {
         Ok(out)
     }
 
+    /// The DLL's own combination of both rounds' shifts, for the parity tests.
+    #[doc(hidden)]
+    pub fn combine(&mut self, luts: &[[u16; 4096]; 3], shifts: &[[[i16; 3]; 2]]) -> Result<Vec<[i16; 3]>, String> {
+        let c = Combine::new(&mut self.e, luts)?;
+        shifts.iter().map(|&[first, second]| c.run(&mut self.e, first, second)).collect()
+    }
+
     pub fn preference(&mut self, imp: u32, fos_out: u32) -> Result<[i16; 3], String> {
         let pb = self.pref_block()?;
         check(self.e.call(F_PREFERENCE, &[imp + RESULT, fos_out, imp + PREF_OUT, pb, 0])?, "Preference()")?;
@@ -472,10 +479,17 @@ impl Combine {
         Ok(Combine { luts, stack: e.alloc(0x1000, None)? + 0x800 })
     }
 
+    /// For a roll without the SCP LUTs (`use_scp` off, or too short for a FOS): both rounds are equal then, but
+    /// the DLL still puts the shift together from them.
+    fn without_luts(e: &mut Emulator, scp: Option<&ScpParams>) -> Result<Option<Combine>, String> {
+        scp.map(|_| Combine::new(e, &identity())).transpose()
+    }
+
     fn run(&self, e: &mut Emulator, first: [i16; 3], second: [i16; 3]) -> Result<[i16; 3], String> {
         let (sp, out) = (self.stack, self.stack + 0x400);
-        e.write(sp + 0x10, &le_i16s(&first))?;
-        e.write(sp + 0x1C, &le_i16s(&second))?;
+        // Four shorts each: the code loads the third with the two bytes after it (and drops them).
+        e.write(sp + 0x10, &le_i16s(&[first[0], first[1], first[2], 0]))?;
+        e.write(sp + 0x1C, &le_i16s(&[second[0], second[1], second[2], 0]))?;
         e.write(sp + 0x84, &le_i16s(&COMBINE_CHOICE))?;
         e.write(sp + 0xB8, &le_u32s(&[self.luts, out]))?;
         e.run(COMBINE, &[(RegisterX86::ESP, sp), (RegisterX86::EBP, self.luts), (RegisterX86::EDI, 1)])?;
@@ -503,17 +517,16 @@ impl RollBalance {
     /// `scp`: run the SCP stage when the roll has a FOS (as the OEM: without FOS results it has no input).
     pub fn new(sba: Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, scp: Option<&ScpParams>) -> Result<RollBalance, String> {
         let mut s = sba;
-        let scp = scp.filter(|p| p.use_scp);
         let (mff, max_fos) = (s.dpi_short(0x3C), s.dpi_short(0x3E));
         if (roll.len() as i64) < (mff as i64).max(1) {
-            // The LUTs change nothing then, but the DLL still puts the shift together from both (equal) rounds.
-            let combine = scp.map(|_| Combine::new(&mut s.e, &identity())).transpose()?;
+            let combine = Combine::without_luts(&mut s.e, scp)?;
             return Ok(RollBalance { s, scp: None, first: None, last: Round { dmin, fos_out: None, impls: Vec::new() }, combine });
         }
         let roll = &roll[..roll.len().min(max_fos.max(0) as usize)];
         let first = Round::new(&mut s, roll, dmin, None)?;
-        let Some(p) = scp else {
-            return Ok(RollBalance { s, scp: None, first: None, last: first, combine: None });
+        let Some(p) = scp.filter(|p| p.use_scp) else {
+            let combine = Combine::without_luts(&mut s.e, scp)?;
+            return Ok(RollBalance { s, scp: None, first: None, last: first, combine });
         };
         let luts = s.scp_luts(first.fos_out.unwrap(), p)?;
         let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };

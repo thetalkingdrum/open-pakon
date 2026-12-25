@@ -815,16 +815,12 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         return None;
     }
     let dir = sba::sba_dir(&env.repo);
-    let scp = if env.scp {
-        match scp::ScpParams::read(&scp::scp_dpi(&dir)) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("OEM SCP stage off: {e}");
-                None
-            }
+    let scp = match scp::ScpParams::read(&scp::scp_dpi(&dir)) {
+        Ok(p) => Some(scp::ScpParams { use_scp: p.use_scp && env.scp, ..p }),
+        Err(e) => {
+            eprintln!("OEM SCP stage off: {e}");
+            None
         }
-    } else {
-        None
     };
     let run = || -> Result<OemBalance, String> {
         let (imgs, roll) = analysis_images_dedup(crops, roll, |c| picture::analysis_image(c, &oem.negmat, &oem.lut));

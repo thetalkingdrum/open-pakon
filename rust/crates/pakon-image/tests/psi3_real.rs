@@ -3,7 +3,8 @@
 //! workflow (`PIAnselStartNewRoll` ... `PIAnselAnalyzeRoll`). Set `PAKON_PSI3_REAL` to the captures' folder, one
 //! folder in it per roll; without it the test does nothing. A roll's folder holds what the DLL was given
 //! (`roll.txt`, `frame_NN.u16`) and `log.txt`, what it worked out, with its tables in the files that names.
-//! Each stage gets the DLL's own input where the log has it, so that a mismatch in one hides none in the next.
+//! `SCPLut.dpi`, if there, is the SCP settings the DLL was given instead of Kodak's. Each stage gets the DLL's own input where the log has it, so that a mismatch in one hides none
+//! in the next.
 
 use std::path::Path;
 
@@ -54,7 +55,8 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
 
     let folder = sba::sba_dir(repo);
     let dpi = sba::dpi_for(&folder, Some(product as i32), Some(generation as i32), sba::SOURCE_NEGATIVE_35).unwrap();
-    let params = scp::ScpParams::read(&scp::scp_dpi(&folder)).unwrap();
+    let own = dir.join("SCPLut.dpi");
+    let params = scp::ScpParams::read(&if own.is_file() { own } else { scp::scp_dpi(&folder) }).unwrap();
     let (shifts, luts) = sba::roll_balance(&folder, &pictures, &dpi, None, Some([r, g, b]), Some(&params)).unwrap();
     let whole = |s: Vec<[f32; 3]>| -> Vec<[i16; 3]> { s.iter().map(|s| s.map(|v| v as i16)).collect() };
     let shifts = whole(shifts);
@@ -62,13 +64,14 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
 
     let mut wrong = Vec::new();
     let mut compared = [frames, 0, 0];
+    let mut seen = vec![false; frames];
 
     // The DLL builds the roll's LUTs again for each picture; without a FOS they change nothing.
     let ours: Vec<u16> = match &luts {
         Some(l) => l.iter().flatten().copied().collect(),
         None => (0..3).flat_map(|_| 0..4096).collect(),
     };
-    assert_eq!(lines("scp").count(), frames);
+    assert_eq!(lines("scp").count(), if params.use_scp { frames } else { 0 });
     for l in lines("scp") {
         let real = u16s(&dir.join(field(l, "file")));
         assert_eq!(real.len(), ours.len());
@@ -100,6 +103,7 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
             wrong.push(format!("the DLL's picture after the LUTs is none of ours: {l}"));
             continue;
         };
+        assert!(!std::mem::replace(&mut seen[k], true), "{}: frame {} twice", dir.display(), k + 1);
         let shift = shorts(field(l, "sba"));
         if shift != shifts[k] {
             wrong.push(format!("shift of frame {}: ours {:?}, the DLL's {shift:?}", k + 1, shifts[k]));
@@ -146,15 +150,19 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 3]) {
 fn psi3_matches_the_real_dll() {
     let Some(dir) = std::env::var_os("PAKON_PSI3_REAL") else { return };
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut rolls: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("roll.txt").is_file()).collect();
+    // Any of a capture's files makes a folder a roll, so that half a capture fails and is not passed over.
+    let is_roll = |p: &std::path::PathBuf| ["roll.txt", "log.txt", "frame_01.u16"].iter().any(|f| p.join(f).is_file());
+    let mut rolls: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(is_roll).collect();
     rolls.sort();
-    assert!(!rolls.is_empty(), "no captures in {}", Path::new(&dir).display());
     let mut all = Vec::new();
+    let mut total = [0; 3];
     for roll in rolls {
         let name = roll.file_name().unwrap().to_string_lossy().into_owned();
         let (wrong, [frames, skin, tones]) = compare(&repo, &roll);
         eprintln!("{name}: {frames} frames, {skin} skin results, {tones} tone curves, {} differences", wrong.len());
+        total.iter_mut().zip([frames, skin, tones]).for_each(|(t, n)| *t += n);
         all.extend(wrong.into_iter().map(|w| format!("{name}: {w}")));
     }
     assert!(all.is_empty(), "{} differences from the real DLL:\n{}", all.len(), all.join("\n"));
+    assert!(total[0] >= 36 && total[1] == total[0] && total[2] > 0, "too little in {}: {total:?}", Path::new(&dir).display());
 }
