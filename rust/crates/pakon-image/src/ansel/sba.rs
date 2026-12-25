@@ -1,7 +1,8 @@
 //! Kodak's scene and roll balance (Ansel SBA with FOS, the roll's "first order statistics"): the RPD
 //! shift for each frame of a roll. It ports what `AnsSbaCapabilityImpl` runs in `PakonIMAu.dll`.
 //!
-//! 1. Each frame is averaged onto a 24 x 36 grid of samples, in R, G, B and in the opponent space N
+//! 1. Fogged film at either end of a frame is cut off ([`Fogged`], in the wrapper, `FUN_10218110`), and
+//!    the rest is averaged onto a 24 x 36 grid of samples, in R, G, B and in the opponent space N
 //!    (neutral), GM (green-magenta), ILL (illuminant) ([`Samples`], createAlgData, `FUN_1028ceb0`).
 //! 2. Pass 1 marks its textured samples and takes its mean colour ([`Work`], `FUN_102aece0` mode 1).
 //! 3. FOS finds the roll's grey axis from those samples of its first `maxFramesToFos` frames
@@ -20,7 +21,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ndarray::{Array3, ArrayView3};
+use ndarray::{s, Array3, ArrayView3};
 
 use super::dpi::{first, num, read_dpi, Dpi};
 use super::fos::{self, FarFrames, Fos};
@@ -127,6 +128,8 @@ pub(super) struct Film {
     pub(super) far: Option<FarFrames>,
     /// Three weights the density model reads as features (per cent).
     pub(super) model: [i16; 3],
+    /// What part of a frame to leave out as fogged (not in PSI 2.4).
+    pub(super) fogged: Option<Fogged>,
 }
 
 impl Film {
@@ -165,7 +168,41 @@ impl Film {
                 None
             },
             model: [short("pcwf")?, short("ix_pcwf")?, short("nonflashadj")?],
+            fogged: Some(Fogged {
+                red: short("fpo")? as i32 + short("fog")? as i32 + 100,
+                most: short("splicepct")? as f64 * 0.01,
+            }),
         })
+    }
+}
+
+/// The columns of a frame that are fogged or light-struck film, or a splice: red over a level in more
+/// than 9 of 10 rows. The balance leaves out as many columns as there are.
+#[derive(Clone, Copy)]
+pub(super) struct Fogged {
+    /// The level (RPD).
+    red: i32,
+    /// With more than this share of the width fogged (`splicePct`), the frame is taken whole.
+    most: f64,
+}
+
+impl Fogged {
+    /// `img` without its fogged columns (`FUN_102136c0` counts them): they are taken to lie together at
+    /// the end nearer to the first, so that end loses their number, wherever they are.
+    fn cut<'a>(&self, img: ArrayView3<'a, i16>) -> ArrayView3<'a, i16> {
+        let (rows, cols, _) = img.dim();
+        let least = ftol(rows as f64 * 0.9 + 0.5);
+        let fogged = |x: &usize| img.slice(s![.., *x, 0]).iter().filter(|&&v| v as i32 > self.red).count() as i32 >= least;
+        let Some(first) = (0..cols).find(fogged) else { return img };
+        let count = (first..cols).filter(fogged).count();
+        if count as f64 / cols as f64 > self.most || cols - count < GRID_W {
+            return img;
+        }
+        if cols as f64 * 0.5 < first as f64 {
+            img.slice_move(s![.., ..cols - count, ..])
+        } else {
+            img.slice_move(s![.., count.., ..])
+        }
     }
 }
 
@@ -199,8 +236,10 @@ impl Samples {
     fn new(img: ArrayView3<i16>, cells: &Cells, min_dmin: [i16; 3]) -> Result<Samples, String> {
         let (rows, cols, bands) = img.dim();
         let ([y0, x0], [down, across]) = (cells.origin, cells.size);
-        let end = |k: usize, n: usize| cells.origin[k] + (n - 1) * cells.pitch[k] + cells.size[k];
-        if bands != 3 || down == 0 || across == 0 || end(0, GRID_H) > rows || end(1, GRID_W) > cols {
+        // The last pixel of the last cell. In a narrow picture PSI 3's cells are wider than their pitch;
+        // the DLL then reads on into the next row.
+        let last = |k: usize, n: usize| cells.origin[k] + (n - 1) * cells.pitch[k] + cells.size[k] - 1;
+        if bands != 3 || down == 0 || across == 0 || last(0, GRID_H) * cols + last(1, GRID_W) >= rows * cols {
             return Err(format!("balance picture {cols}x{rows} out of range"));
         }
         let mut s = Samples { planes: [[0; SAMPLES]; 6], min: [32000; 3] };
@@ -210,11 +249,15 @@ impl Samples {
             for yy in y..y + down {
                 for xx in x..x + across {
                     for (c, s) in sum.iter_mut().enumerate() {
-                        *s += img[(yy, xx, c)] as u16 as i32;
+                        *s += img[(yy + xx / cols, xx % cols, c)] as u16 as i32;
                     }
                 }
             }
-            let rgb = sum.map(|v| (v / (down * across) as i32).min(4095));
+            let rgb = sum.map(|v| v / (down * across) as i32);
+            if rgb.iter().any(|&v| v > 32000) {
+                return Err(format!("balance picture with a sample of {rgb:?}")); // as the DLL
+            }
+            let rgb = rgb.map(|v| v.min(4095));
             for c in 0..3 {
                 s.planes[c][i] = rgb[c] as i16;
                 if rgb[c] > min_dmin[c] as i32 {
@@ -482,6 +525,7 @@ impl Balance {
 
     /// A frame's samples, not yet analysed.
     fn frame(&self, img: ArrayView3<i16>, dmin: Option<[i64; 3]>) -> Result<Frame, String> {
+        let img = self.film.fogged.map_or(img, |f| f.cut(img));
         let samples = Samples::new(img, &Cells::psi3(img.dim().0, img.dim().1), self.film.min_dmin)?;
         let dmin = self.frame_dmin(samples.min, dmin);
         Ok(Frame::new(samples, dmin))

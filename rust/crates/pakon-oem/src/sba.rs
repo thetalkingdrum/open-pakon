@@ -8,7 +8,8 @@
 //! structures the OEM C++ wrapper (AnsSbaCapabilityImpl) would build.
 //!
 //! Per roll:
-//!   1. each frame: createAlgData (24x36 sample grid) + Sba() pass 1;
+//!   1. each frame: the wrapper's fogged columns cut off, createAlgData
+//!      (24x36 sample grid) + Sba() pass 1;
 //!   2. SbaCalcFosResults over the first `maxFramesToFos` frames;
 //!   3. each frame: Dmin lowered to the roll's, Sba() pass 2 with the FOS
 //!      results, then Preference() -> the frame's RPD shift (R, G, B).
@@ -23,12 +24,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ndarray::{Array3, ArrayView3, Axis};
+use ndarray::{Array3, ArrayView3};
 pub use pakon_image::ansel::dpi::read_dpi;
 pub use pakon_image::ansel::picture::{analysis_image, analysis_image_sized, film_base, film_base_rpd, ANALYSIS_H, ANALYSIS_W, KCDFS_H, KCDFS_W};
 pub use pakon_image::ansel::sba::{dpi_for, sba_dir, SOURCE_NEGATIVE_35};
 pub use pakon_image::ansel::scp::{apply as apply_scp, scp_dpi, ScpLuts, ScpParams};
-use unicorn_engine::Unicorn;
+use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, check, fail, le_i16s, le_u32s, set_eax, AnselState, Crt};
 
@@ -39,6 +40,14 @@ const F_SBA: u32 = 0x1028_B8D0;
 const F_FOS: u32 = 0x1028_F570;
 const F_PREFERENCE: u32 = 0x1028_C780;
 const F_BUILD_SCP_LUTS: u32 = 0x1028_7EB0;
+/// AnsSbaCapabilityImpl::analyzePass1 (FUN_10218110) from where it has its picture and parameters
+/// until it has set up createAlgData's picture: it counts the fogged columns ("numSplicesCols") and
+/// copies the rest to a picture of its own ("usedCroppedImage"). The call between the two parts
+/// (FUN_10213860, peaks among the columns' means) is left out: it is slow here, and only labels the
+/// result (+0x3bd0 -> +0x38e0, after Preference).
+const CROP: [std::ops::Range<u32>; 2] = [0x1021_8335..0x1021_83CB, 0x1021_83DD..0x1021_8790];
+/// The global AnsError pointer that means success (null here: its initializer has not run).
+const NO_ERROR: u32 = 0x106B_5BD4;
 
 // AnsSbaCapabilityImpl layout (only what the C core touches).
 const IMPL_SIZE: u32 = 0x5A00;
@@ -174,6 +183,7 @@ pub struct Sba {
     pcode: u32,
     sfs: u32,
     block: u32,
+    cropped: usize,
 }
 
 fn pack(src: &[u8], layout: &[(usize, usize, usize)], size: usize) -> Vec<u8> {
@@ -188,6 +198,7 @@ impl Sba {
     /// `dpi` is a file name under `<dir>/SbaDPI`.
     pub fn new(dll: &Path, dir: &Path, dpi: &str) -> Result<Sba, String> {
         let mut e = Emulator::new(dll, AnselState::default(), stub)?;
+        e.thread_block()?; // for the C++ in CROP
         let dpi = read_dpi(&dir.join("SbaDPI").join(dpi))?;
         let first = |k: &str| dpi.get(k).and_then(|v| v.first()).cloned().ok_or(format!("{k} missing from the .dpi"));
         let pp = dir.join("Pcode").join(first("pcode")?);
@@ -225,7 +236,7 @@ impl Sba {
             }
         }
         let block = e.alloc(56, Some(&pack(&b, SBA_BLOCK, 56)))?;
-        Ok(Sba { e, dpi, dpi_bytes: b, pcode, sfs, block })
+        Ok(Sba { e, dpi, dpi_bytes: b, pcode, sfs, block, cropped: 0 })
     }
 
     /// Run at Windows' x87 precision ([`emu::Machine::fpu53`]), for the parity tests.
@@ -286,15 +297,23 @@ impl Sba {
         e.write(imp + DPI, &self.dpi_bytes)?;
         e.write(imp + PCODE_PTR, &self.pcode.to_le_bytes())?;
         e.write(imp + INFO, &CMD_DEFAULTS)?;
-        let mut planes = Vec::with_capacity(rows * cols * 6);
-        for c in 0..3 {
-            for v in rpd.index_axis(Axis(2), c).iter() {
-                planes.extend_from_slice(&v.to_le_bytes());
-            }
+        let pixels: Vec<i16> = rpd.iter().copied().collect();
+        let data = e.alloc(2 * pixels.len() as u32, Some(&le_i16s(&pixels)))?;
+        // Kodak's picture class: layout (0: interleaved), width, height, bands, bits, padding, data.
+        let picture = e.alloc(0x24, Some(&le_u32s(&[0, 0, 1, cols as u32, rows as u32, 3, 12, 0, data])))?;
+        let frame = e.alloc(0x1000, None)? + 0xF00;
+        e.write(frame + 0x10, &picture.to_le_bytes())?;
+        // What the function's start puts there: this, and the "no error" object.
+        e.write(frame - 0x20, &imp.to_le_bytes())?;
+        let no_error = e.u32(NO_ERROR);
+        e.write(frame - 0x14, &no_error.to_le_bytes())?;
+        for part in CROP {
+            // EAX: the result of the call left out, for the label.
+            e.run(part, &[(RegisterX86::EBP, frame), (RegisterX86::EDI, imp), (RegisterX86::ESI, picture), (RegisterX86::EAX, 0)])?;
         }
-        let data = e.alloc(planes.len() as u32, Some(&planes))?;
-        let n = (rows * cols * 2) as u32;
-        let image = e.alloc(16, Some(&le_u32s(&[0, data, data + n, data + 2 * n])))?; // planar
+        let image = frame - 0x50;
+        let (rows, cols) = (e.u32(frame - 0x1AC), e.u32(frame - 0x1A8));
+        self.cropped += (cols as usize != rpd.dim().1) as usize;
         let g: Vec<u32> = [rows as i32, cols as i32, 99999, 99999, 99999, 99999, 24, 36, 99999, 99999, 0].map(|v| v as u32).to_vec();
         let geometry = e.alloc(64, Some(&le_u32s(&g)))?;
         let inner = e.alloc(8, None)?;
@@ -435,6 +454,11 @@ impl RollBalance {
     /// The roll's SCP LUTs, when the stage ran.
     pub fn scp(&self) -> Option<&ScpLuts> {
         self.scp.as_ref()
+    }
+
+    /// How many times a picture had fogged columns cut off.
+    pub fn cropped(&self) -> usize {
+        self.s.cropped
     }
 
     /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).

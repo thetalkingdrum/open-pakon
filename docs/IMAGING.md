@@ -512,6 +512,7 @@ itself does not load `PakonIMAu.dll`.
 |---|---|---|
 | decode the SBA tables | `SbaDecodePcode` `0x102884b0` | `oem/ansel/sba/Pcode/pcode-dls_1.7` |
 | hue weighting table | `Makesfs` `0x102ac820` | `Sfs/sfsTable35`; out = object `+0x2c` |
+| per frame: fogged columns left out | `FUN_10218110`, `FUN_102136c0` | `fpo`, `fog`, `splicePct` |
 | per frame: 24×36 sample grid | `createAlgData` `0x1028ceb0` | planar 16-bit RPD, `minDmin` aim |
 | per frame: pass 1 | `Sba()` `0x1028b8d0`, mode 1 | DPI block (`FUN_10214e30`), command switches |
 | roll: FOS | `SbaCalcFosResults` `0x1028f570` | first `maxFramesToFos` frames, the same DPI block (`fpo`, `orderFpo*`) |
@@ -519,6 +520,25 @@ itself does not load `PakonIMAu.dll`.
 
 The result is the shift at object `+0x3a38` (`getShifts`): R, G, B in RPD
 codes. The shift both balances colour and sets each frame's density.
+
+**Fogged columns** (PSI 3 only). Before pass 1 the wrapper `FUN_10218110` leaves
+fogged or light-struck film out of the analysis picture. A column (across the
+film's travel) counts as fogged when red is over `fpo + fog + 100` (1979 RPD in
+every shipped `.dpi`) in at least `trunc(0.9 rows + 0.5)` of its rows. If any
+are, at most `splicePct` (55 %) of the columns, and at least 36 others remain,
+the balance drops *as many columns as there are fogged ones* from one end: the
+right end when the first fogged column lies past the middle, else the left. It
+does not check that they lie there. This holds for every pass 1 (before and
+after the SCP LUTs) and for a frame balanced alone; flesh, CNA and the rest see
+the whole picture. PSI 2.4's wrapper (`FUN_10001940`) has no such step.
+
+The code is in the C++ wrapper, not in the plain-C core, so the host and the
+port both missed it at first and agreed with each other. Real rolls reach it. On
+one of 36 frames, the frame with 80 of its 192 columns fogged moves by
++232, +215, +186 RPD codes, one with 38 by -13, -7, -13, and the other frames by
+up to about 34, since the SCP LUTs change with them. `pakon-oem` now runs
+Kodak's own instructions for it (`0x10218335`-`0x10218790`), and
+`fogged_ends_match_the_dll` compares the two.
 
 **FOS** (film-order analysis): the roll's film base is each channel's lowest
 frame Dmin, and the near-neutral samples of all frames give the film's grey
@@ -1261,7 +1281,8 @@ twice and tops out at 4095), the Noise Filter vertical `lp3` is `[1 2 2] / 5`.
 ### KCDFS: SCP LUT and shifts
 
 `PIKcdfsStartNewRoll(lut, dmin_r, dmin_g, dmin_b)` (dmin from `0x1000d7b0`), `PIKcdfsAddThumbNail` (250 x 375
-portrait thumbnails, the OEM's lo-res rect; an area-weighted box average of the frame, up to 40 frames), `PIKcdfsChainLoop(do_scp = 1, pref_flag)` and
+portrait thumbnails, the OEM's lo-res rect; an area-weighted box average of the frame, up to 40 frames), `PIKcdfsChainLoop(do_scp = 1, pref_flag)` (the flag, TLB.dll's setting at
+`+0x4ac` = 1, picks `Preference` mode 5 or 0, which 2.4 treats alike) and
 `PIKcdfsGetShift_{R,G,B}` (`0x10001e50/80/b0`, `i16` at `[frame + 0x39c6/c8/ca]`). `ansel/kcdfs.rs` ports this C core;
 `pakon-oem/src/kcdfs.rs` runs the original under Unicorn for the parity test (entry points `CiColorCorrectionKcdfs` stages `bStep1` `0x10001940`, `bStep2` `0x10001c20` ->
 `SbaCalcFosResults` `0x1022bb20`, `Sba` `0x102286c0`, `SbaBuildSCPLuts` `0x1022b250` or `Preference` `0x1022ad90`).
