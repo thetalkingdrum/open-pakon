@@ -634,7 +634,7 @@ holds parameters, not a table: zero pivot, visual weighting, Dmin modified,
 and the block {offsetOption, visualWeighting, proportionalCorrection,
 slopeDeltaThreshold}: three 4096-entry LUTs, per channel a gain about 0
 correcting the roll's grey axis (its slope across channels), clipped to
-0…4095. The scene `dmin` goes through them, and the balance runs again on the
+0…4095. The film base the FOS found (not the scene `dmin` given) goes through them (`modifyDmin`), and the balance runs again on the
 LUT-mapped images (the OEM's "afterSCPLutSba" / "afterSCPLutFos"); the render
 applies the LUTs to the RPD before each frame's shift. It is the same Ansel C
 as PSI 2.4's `SbaBuildSCPLuts` (`0x1022b250`): on the same inputs the two
@@ -862,7 +862,9 @@ than `elmoCriticalPercent` 5 % of pixels dark and saturated past the `elmo*Limit
 `elmoAggressiveness` (1, low). ToneHelper (`AnsToneHelperCapabilityImpl::analyze`, `FUN_101db890` maps
 the tree's terminal class: below 3 -> (1, class), else (2, 3)) reads `toneHelper-default.dpi` for CN-Enhanced:
 `decisionTree = AllOnTree1`, whose root splits luma standard deviation at 1.0, so every picture with any
-detail lands on class 4, high. The other trees (`dTree1`, `deiTree1`) split at 285 and lead to classes 0, 2, 3.
+detail lands on class 4, high. Under 1.0 (a blank frame) the tree asks how many levels the tone scale moves the frame's
+pixels and its edge pixels, by tone range, and usually ends in class 2, low. A frame with no edge pixel at all divides 0
+by 0 there, every "less than" fails, and it ends in class 3, high. In practice only ELMO frames and nearly blank ones are low. The other trees (`dTree1`, `deiTree1`) split at 285 and lead to classes 0, 2, 3.
 
 | Module | What it is | OEM settings | Output | Modelled |
 |---|---|---|---|---|
@@ -872,7 +874,7 @@ detail lands on class 4, high. The other trees (`dTree1`, `deiTree1`) split at 2
 | PFD | Pyramid frequency decomposition: the LUT on an edge-preserving pedestal, the texture kept; 8 levels, edge thresholds `7 82 82 74 65 57 49 49` (`AnsPfdOperand::setToneLut`) | `pfd/pfd-CN-35-default.dpi` | Ima aggregate | yes (`pakon_image::pfd`, bit-exact with the DLL) |
 | DRA | Dynamic range to paper 1200-2000 about 1550, curves by scene | `dra/*.dpi`, `*.ttc` (identity but `lowBacklit`, a shadow lift) | `draFwdMat`, `draLut`, `draInvMat` | yes, after CNA (`ansel::dra`) |
 | ContrastAdjust | Slope about 1550, limited per level (`aUpperMinSlope` ...); also takes the user's contrast (`COMBINE_WITH_SLOPE`) | `contrast/contrast-CNEnhanced.dpi` | LUT | the slope limits (`ansel::contrast`); the user contrast is identity (our Contrast slider is a plain slope) |
-| ToneHelper | Picks the aggressiveness | `toneHelper/toneHelper-default.dpi`, `AllOnTree1` | none | its root split (`ansel::contrast::aggressiveness`) |
+| ToneHelper | Picks the aggressiveness | `toneHelper/toneHelper-default.dpi`, `AllOnTree1` | none | yes (`ansel::contrast::aggressiveness`) |
 | FUGC | A curve at the thin end of the scale (its under-exposure ranges are off: all multipliers 0) | `fugc/fugc-defaultParams.dpi`, `NoShift_fugc-generic0225.lut` | LUT | yes (`ansel::fugc`) |
 | Falloff | Lens falloff, 0.7 stop | `falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | operand 0x328 | yes (`colour::Falloff`) |
 | FilmLut | Per-film 3-band LUT | `filmLut/filmLut-scanner-prod-gen-default-default-default.lut`: all 4096 rows identity | LUT | not needed |
@@ -994,7 +996,8 @@ photos opened from a folder, which have no film base on this scale.
 engine builds each frame's AutoTone LUT as `analyzeAutoTone` does (CNA, DRA, ContrastAdjust), takes the
 aggressiveness from CNA's ELMO test and ToneHelper's tree, and renders high frames through PFD and low ones
 through AST. Checked bit for bit against the DLL's own code: PFD's pedestal, CNA, DRA and ContrastAdjust. The whole Premium picture is exact against the real DLL
-on two rolls of 36 (`tests/psi3_real.rs`; every frame high, so AST, which has only its own unit tests, has not been compared with the DLL). On rolls 20, 22, 24-27, 29 and 28
+(`tests/psi3_real.rs`): on two real rolls of 36, where every frame is high, and on rolls made to be rated low (strong saturated
+patches for ELMO, blank frames), so through AST too, at 192x128 and at full size. No real frame rated low has been compared. On rolls 20, 22, 24-27, 29 and 28
 no frame had low aggressiveness, and ContrastAdjust held every frame's upper slope to its minimum. The other
 Premium-only capabilities:
 
@@ -1095,7 +1098,7 @@ slopeFactor 500) takes the LUT's slope over +-10 entries and turns it into a chr
 below the nominal slope `(x - 1) * 0.5 + 1`, above it `x / ((1 - x) * 0.5 + x)`; `getLuts` (`FUN_1017de10`)
 stores it in Q14. The op (`FUN_100b39f0`): `n = ((R + G + B) * 0x5555 + 0x8000) >> 16`, each channel
 `lut[n] + ((gain[n] * (c - n) + 0x2000) >> 14)`, negative values to 0. So AST is the LUT per pixel with the
-colour kept in proportion to the contrast. `pakon_image::ast`.
+colour kept in proportion to the contrast. Exact against the real DLL. `pakon_image::ast`.
 
 **PFD [C] (Premium, high aggressiveness; `PAKON_OEM_PFD=0` takes Citras instead).** Pyramid frequency
 decomposition: the LUT on a smooth, edge-preserving pedestal of the neutral, with the texture (neutral minus

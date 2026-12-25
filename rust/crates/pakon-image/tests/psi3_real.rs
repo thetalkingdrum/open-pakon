@@ -168,13 +168,13 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
         if ours.lut != curve(&dir.join(field(c, "file"))) || ours.elmo != (field(c, "elmo") == "1") {
             wrong.push(format!("CNA of frame {}", k + 1));
         }
-        let aggr = contrast::aggressiveness(&ours.lum[..4096], ours.elmo);
-        if aggr.to_string() != field(s, "aggr") {
-            wrong.push(format!("aggressiveness of frame {}: ours {aggr}, the DLL's {}", k + 1, field(s, "aggr")));
-        }
         let (after, clip) = range.lut(&ours.lum, &ours.edge, &ours.lut);
         if after != curve(&dir.join(field(s, "infile"))) || format!("{},{}", clip.0, clip.1) != field(d, "range") {
             wrong.push(format!("DRA of frame {}", k + 1));
+        }
+        let aggr = contrast::aggressiveness(&ours.lum[..4096], &ours.edge[..4096], &after, ours.elmo);
+        if aggr.to_string() != field(s, "aggr") {
+            wrong.push(format!("aggressiveness of frame {}: ours {aggr}, the DLL's {}", k + 1, field(s, "aggr")));
         }
         let (held, _) = limits.constrain(&after, field(s, "ucp").parse().unwrap(), field(s, "aggr").parse().unwrap());
         if held != curve(&dir.join(field(s, "file"))) {

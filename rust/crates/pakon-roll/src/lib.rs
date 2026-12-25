@@ -724,12 +724,12 @@ fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], frames
         let field = falloff.filter(|l| l.runs_at(f.exposure)).map(|l| l.field(img.dim().1, img.dim().0));
         let fall = |x: usize, y: usize| field.as_ref().map_or(0, |l| l.analysis_at(x, y) as i32);
         let c = cna.analyze(fugc::analysis_picture(img.view(), whole(s), curves.as_deref(), fall).view(), [0; 3])?;
-        let aggr = contrast::aggressiveness(&c.lum[..4096], c.elmo);
         let (mut lut, mut range, mut held) = (c.lut, None, false);
         if let Some(d) = &dra {
             let (l, r) = d.lut(&c.lum, &c.edge, &lut);
             (lut, range) = (l, Some(r));
         }
+        let aggr = contrast::aggressiveness(&c.lum[..4096], &c.edge[..4096], &lut, c.elmo);
         if let Some(k) = &contrast {
             let (l, hit) = k.constrain(&lut, 0, aggr as u32);
             (lut, held) = (l, hit.iter().any(|&x| x));
@@ -2512,6 +2512,14 @@ mod tests {
             let given = std::fs::read_to_string(dir.join("roll.txt")).unwrap();
             let given: Vec<i64> = given.split_whitespace().map(|v| v.parse().unwrap()).collect();
             let [w, h, frames, mode, r, g, b, product, generation] = given[..] else { panic!("{name}: roll.txt") };
+            // A capture's own SCP settings: the stage off, which the app can do too, or others, which it cannot
+            // (`psi3_real` has those).
+            let own = dir.join("SCPLut.dpi");
+            let scp = !own.is_file() || pakon_image::ansel::scp::ScpParams::read(&own).unwrap().use_scp;
+            if own.is_file() && scp {
+                eprintln!("{name}: left out, not the settings the app ships");
+                continue;
+            }
             let (w, h, frames, code) = (w as usize, h as usize, frames as usize, (product as i32, generation as i32));
             // the frames along the strip, each a quarter turn from how the DLL has it
             let mut ribbon = Array3::<u16>::zeros((w * frames, h, 3));
@@ -2527,7 +2535,7 @@ mod tests {
 
             let mut env = Env::from_env_with_eeprom(&repo, None);
             env.work_dir = work.clone();
-            env.scp = !dir.join("SCPLut.dpi").is_file(); // those captures had the stage off
+            env.scp = scp;
             let centres: Vec<i64> = (0..frames).map(|k| (k * w + w / 2) as i64).collect();
             let req = ExportRequest {
                 ribbon: work.join("ribbon.npy"),

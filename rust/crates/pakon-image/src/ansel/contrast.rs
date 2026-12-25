@@ -209,24 +209,56 @@ impl Settings {
     }
 }
 
-/// The aggressiveness of a frame's tone (`resolveContrastAggressiveNess`, `FUN_101049d0`): 1 low, 2 high. `lum`:
-/// CNA's histogram of the neutral; `elmo`: its ELMO test, which holds it low. Pakon never sets a user contrast,
-/// so ToneHelper's tree decides (`toneHelper-default.dpi`, `AllOnTree1`): a luma standard deviation over 1.0 is
-/// class 4, high. Under it (a blank frame) the tree goes on to classes 2 and 3; we take 2, low [INF]. The tree
-/// has no test on the exposure level, though Ansel hands it that.
-pub fn aggressiveness(lum: &[u32], elmo: bool) -> u8 {
-    let (mut n, mut s, mut s2) = (0f64, 0f64, 0f64);
-    for (i, &c) in lum.iter().enumerate() {
-        let (c, x) = (c as f64, i as f64);
-        n += c;
-        s += c * x;
-        s2 += c * x * x;
-    }
-    if elmo || n < 2.0 {
+/// The aggressiveness of a frame's tone (`resolveContrastAggressiveNess`, `FUN_101049d0`): 1 low, 2 high. `lum`,
+/// `edge`: CNA's histograms of the neutral and of its edge pixels; `lut`: the tone scale after DRA; `elmo`: CNA's
+/// ELMO test, which holds it low. Pakon never sets a user contrast, so ToneHelper's tree decides (`FUN_101db890`,
+/// `toneHelper-default.dpi`, `AllOnTree1`; its classes 3 and 4 are high, 2 is low).
+///
+/// A luma standard deviation of 1.0 or more is class 4, high: every real picture. Under it (a blank frame) the tree
+/// asks how far the tone scale moves the pixels ([`work`]). A frame without a single edge pixel has no such measure:
+/// the DLL's 0/0 fails every "less than", which ends in class 3, high. The tree has no test on the exposure level,
+/// though Ansel hands it that.
+pub fn aggressiveness(lum: &[u32], edge: &[u32], lut: &[u16; N], elmo: bool) -> u8 {
+    if elmo {
         return 1;
     }
-    let var = (s2 - s * s / n) / (n - 1.0);
-    if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
+    let (sigma, skew) = spread(lum);
+    // As the tree's nodes compare: NaN is not less.
+    let less = |v: f32, limit: f32| v < limit;
+    let high = if !less(sigma, 1.0) {
+        true
+    } else {
+        let ([edge_low, .., edge_total], [_, _, _, lum_high, lum_total]) = (work(edge, lut), work(lum, lut));
+        !less(edge_total, 57.672)
+            && less(lum_total, 176.883)
+            && (!less(edge_low, 39.512) || (!less(skew, 1.128) && !less(lum_high, 41.908)))
+    };
+    if high { 2 } else { 1 }
+}
+
+/// The standard deviation and the skew of a histogram (`FUN_10278730`), 0 where it has none.
+fn spread(hist: &[u32]) -> (f32, f32) {
+    let sum = |f: &dyn Fn(f64) -> f64| hist.iter().enumerate().map(|(i, &c)| c as f64 * f(i as f64)).sum::<f64>();
+    let n = sum(&|_| 1.0);
+    if n < 2.0 {
+        return (0.0, 0.0);
+    }
+    let mean = sum(&|x| x) / n;
+    let var = sum(&|x| (x - mean).powi(2)) / (n - 1.0);
+    if var == 0.0 {
+        return (0.0, 0.0);
+    }
+    (var.sqrt() as f32, (sum(&|x| (x - mean).powi(3)) / (n * var.sqrt() * var)) as f32)
+}
+
+/// ToneHelper's "work" of a tone scale on a histogram (`FUN_10278df0`): the levels it moves a pixel by, on average
+/// over the pixels inside the four tone ranges, as each range's share (low, mid low, mid high, high) and their sum.
+/// NaN when no pixel is inside.
+fn work(hist: &[u32], lut: &[u16; N]) -> [f32; 5] {
+    const RANGES: [std::ops::RangeInclusive<usize>; 4] = [600..=1149, 1150..=1549, 1550..=1849, 1850..=2449];
+    let n: u32 = RANGES.iter().map(|r| hist[r.clone()].iter().sum::<u32>()).sum();
+    let [a, b, c, d] = RANGES.map(|r| (r.map(|i| hist[i] as f64 * (lut[i] as f64 - i as f64).abs()).sum::<f64>() / n as f64) as f32);
+    [a, b, c, d, a + b + c + d]
 }
 
 #[cfg(test)]
@@ -241,6 +273,23 @@ mod tests {
     /// A straight line of `slope` through (1550, 1550), clamped.
     fn line(slope: f64) -> [u16; N] {
         std::array::from_fn(|i| (1550.0 + (i as f64 - 1550.0) * slope).round().clamp(0.0, 4095.0) as u16)
+    }
+
+    /// The DLL's own ratings of blank frames (`tests/psi3_real.rs` has them all).
+    #[test]
+    fn blank_frames() {
+        let hist = |v: &[(usize, u32)]| {
+            let mut h = vec![0u32; N];
+            v.iter().for_each(|&(i, c)| h[i] = c);
+            h
+        };
+        let up: [u16; N] = std::array::from_fn(|i| i as u16 + 25);
+        let flat = hist(&[(1676, 23940)]);
+        assert_eq!(aggressiveness(&flat, &hist(&[]), &up, false), 2, "no edge at all: high");
+        assert_eq!(aggressiveness(&flat, &hist(&[]), &up, true), 1, "ELMO holds it low");
+        let noise = hist(&[(1675, 1180), (1676, 21560), (1677, 1200)]);
+        assert_eq!(aggressiveness(&noise, &hist(&[(1676, 1300)]), &up, false), 1);
+        assert_eq!(aggressiveness(&hist(&[(1600, 50), (1700, 50)]), &hist(&[(1600, 50)]), &up, false), 2, "a picture");
     }
 
     #[test]

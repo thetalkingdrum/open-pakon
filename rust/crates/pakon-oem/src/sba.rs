@@ -528,9 +528,12 @@ impl RollBalance {
             let combine = Combine::without_luts(&mut s.e, scp)?;
             return Ok(RollBalance { s, scp: None, first: None, last: first, combine });
         };
-        let luts = s.scp_luts(first.fos_out.unwrap(), p)?;
-        let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
-        let last = Round::new(&mut s, roll, dmin, Some(&luts))?;
+        let fos_out = first.fos_out.unwrap();
+        let luts = s.scp_luts(fos_out, p)?;
+        // The film base the first round found (as the real DLL's captures have it), not the one given.
+        let found = s.e.s16(fos_out + 0xC, 3);
+        let base = std::array::from_fn(|c| if p.modify_dmin { luts[c][found[c].clamp(0, 4095) as usize] as i64 } else { found[c] as i64 });
+        let last = Round::new(&mut s, roll, Some(base), Some(&luts))?;
         let combine = Some(Combine::new(&mut s.e, &luts)?);
         Ok(RollBalance { s, scp: Some(luts), first: Some(first), last, combine })
     }

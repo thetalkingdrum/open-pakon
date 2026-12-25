@@ -876,8 +876,9 @@ impl RollBalance {
         };
         // "afterSCPLutSba", "afterSCPLutFos": again on the straightened roll.
         let luts = scp::build(fos.axis_words(), fos.dmin, p)?;
-        let before = Some((dmin, fos));
-        let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
+        // The second round's film base is the one the first found, not the one given: every capture of the DLL.
+        let base = std::array::from_fn(|c| if p.modify_dmin { luts[c][fos.dmin[c].clamp(0, 4095) as usize] as i64 } else { fos.dmin[c] as i64 });
+        let (before, dmin) = (Some((dmin, fos)), Some(base));
         let frames = roll.iter().map(|f| balance.pass1(scp::apply(f.view(), &luts).view(), dmin)).collect::<Result<Vec<_>, _>>()?;
         let fos = balance.fos(&frames)?;
         Ok(RollBalance { balance, dmin, fos: Some(fos), scp: Some(luts), before, combine })
