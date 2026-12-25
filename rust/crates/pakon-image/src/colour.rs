@@ -655,6 +655,19 @@ pub fn render_stages(
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
+    render_stages_with(rgb, m, lut, stages, adj, grey, |p| table.lookup(p.map(|c| c / 4095.0f32)))
+}
+
+/// Like [`render_stages`], mapping each 12-bit RPD triple (`0.0..=4095.0`) to sRGB (`0.0..=1.0`) with `map`.
+pub fn render_stages_with(
+    rgb: ArrayView3<u16>,
+    m: &Matrix,
+    lut: &[f32],
+    stages: &Stages<'_>,
+    adj: Option<&Adjust>,
+    grey: bool,
+    map: impl Fn([f32; 3]) -> [f32; 3] + Sync,
+) -> Array3<u16> {
     let Stages { nra, scp_luts, bal, fugc, falloff, tone } = *stages;
     let (h, w, _) = rgb.dim();
     let fall = falloff.map(|f| f.field(w, h));
@@ -698,7 +711,7 @@ pub fn render_stages(
                         rpx[2] = p[2];
                     }
                     for (opx, rpx) in orow.chunks_exact_mut(3).zip(row_rpd.chunks_exact(3)) {
-                        let s = table.lookup([rpx[0] / 4095.0f32, rpx[1] / 4095.0f32, rpx[2] / 4095.0f32]);
+                        let s = map([rpx[0], rpx[1], rpx[2]]);
                         opx[0] = to_u16(s[0]);
                         opx[1] = to_u16(s[1]);
                         opx[2] = to_u16(s[2]);
@@ -746,13 +759,132 @@ pub fn render_stages(
                 let mean = (p[0] + p[1] + p[2]) / 3.0f32;
                 p = [mean; 3];
             }
-            let s = table.lookup(p.map(|c| c / 4095.0f32));
+            let s = map(p);
             for c in 0..3 {
                 orow[(x, c)] = to_u16(s[c]);
             }
         }
     });
     out
+}
+
+/// Like [`render_stages`], converting RPD to sRGB through Kodak's 31³ CMM (`cmm`): returns both the smooth
+/// 16-bit sRGB image (for 16-bit TIFFs, via [`Cmm31::eval_f32`]) and the bit-exact 8-bit sRGB image
+/// (via [`Cmm31::eval_u8`], matching `PakonIMAu.dll`'s `PIColorAdjustPlanar`).
+pub fn render_stages_cmm(
+    rgb: ArrayView3<u16>,
+    m: &Matrix,
+    lut: &[f32],
+    cmm: &crate::cmm::Cmm31,
+    stages: &Stages<'_>,
+    adj: Option<&Adjust>,
+    grey: bool,
+) -> (Array3<u16>, Array3<u8>) {
+    let Stages { nra, scp_luts, bal, fugc, falloff, tone } = *stages;
+    let (h, w, _) = rgb.dim();
+    let fall = falloff.map(|f| f.field(w, h));
+    let fall = fall.as_ref();
+    let contrast = adj.map_or(0.0, |a| a.contrast_slope());
+    let off = adj.map(|a| a.offsets());
+    let sharp = adj.map_or(0.0, |a| a.sharp());
+    let mut out16 = Array3::<u16>::zeros((h, w, 3));
+    let mut out8 = Array3::<u8>::zeros((h, w, 3));
+    if h == 0 || w == 0 {
+        return (out16, out8);
+    }
+    let rgb = rgb.as_standard_layout();
+
+    if nra.is_none() && sharp == 0.0 && matches!(tone, None | Some(ToneScale::Point(_))) {
+        let point_tone = match tone {
+            Some(ToneScale::Point(t)) => Some(t),
+            _ => None,
+        };
+        let src = rgb.as_slice().expect("standard layout");
+        let dst16 = out16.as_slice_mut().expect("contiguous");
+        let dst8 = out8.as_slice_mut().expect("contiguous");
+        dst16
+            .par_chunks_exact_mut(3 * w)
+            .zip(dst8.par_chunks_exact_mut(3 * w))
+            .zip(src.par_chunks_exact(3 * w))
+            .enumerate()
+            .for_each_init(
+                || vec![0f32; 3 * w],
+                |row_rpd, (y, ((orow16, orow8), srow))| {
+                    for (x, (rpx, spx)) in row_rpd.chunks_exact_mut(3).zip(srow.chunks_exact(3)).enumerate() {
+                        let base = rpd_base(spx, m, lut);
+                        let fv = fall.map_or((0.0, 4095.0), |f| (f.at(x, y), f.max));
+                        let mut p = rpd_after(base, contrast, scp_luts, bal, fugc, fv, point_tone, off.as_ref());
+                        if grey {
+                            let mean = (p[0] + p[1] + p[2]) / 3.0f32;
+                            p = [mean; 3];
+                        }
+                        rpx[0] = p[0];
+                        rpx[1] = p[1];
+                        rpx[2] = p[2];
+                    }
+                    for ((opx16, opx8), rpx) in orow16.chunks_exact_mut(3).zip(orow8.chunks_exact_mut(3)).zip(row_rpd.chunks_exact(3)) {
+                        let p = [rpx[0], rpx[1], rpx[2]];
+                        let s16 = cmm.eval_f32(p);
+                        let s8 = cmm.eval_u8(p.map(|v| (v + 0.5).clamp(0.0, 4095.0) as u16));
+                        for c in 0..3 {
+                            opx16[c] = to_u16(s16[c]);
+                            opx8[c] = s8[c];
+                        }
+                    }
+                },
+            );
+        return (out16, out8);
+    }
+
+    let filtered = nra.map(|n| {
+        let mut base = vec![0u16; h * w * 3];
+        base.par_chunks_exact_mut(3 * w).enumerate().for_each(|(y, out)| {
+            let row = rgb.index_axis(Axis(0), y);
+            for x in 0..w {
+                let o = rpd_base(row.index_axis(Axis(0), x).as_slice().unwrap(), m, lut);
+                for c in 0..3 {
+                    out[3 * x + c] = (o[c] + 0.5) as u16;
+                }
+            }
+        });
+        n.apply(&mut base, w, h);
+        base
+    });
+    let base = |x: usize, y: usize| match &filtered {
+        Some(f) => std::array::from_fn(|c| f[(y * w + x) * 3 + c] as f32),
+        None => rpd_base(rgb.slice(s![y, x, ..]).as_slice().unwrap(), m, lut),
+    };
+    let rpd = stages.rows(w, h, base, contrast, off.as_ref());
+
+    out16
+        .axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .zip(out8.axis_iter_mut(Axis(0)).into_par_iter())
+        .enumerate()
+        .for_each(|(y, (mut orow16, mut orow8))| {
+            let v = &rpd[y];
+            let sharpened;
+            let v: &[f32] = if sharp != 0.0 {
+                sharpened = unsharp_row(&rpd, y, sharp);
+                &sharpened
+            } else {
+                v
+            };
+            for x in 0..w {
+                let mut p = [v[3 * x], v[3 * x + 1], v[3 * x + 2]];
+                if grey {
+                    let mean = (p[0] + p[1] + p[2]) / 3.0f32;
+                    p = [mean; 3];
+                }
+                let s16 = cmm.eval_f32(p);
+                let s8 = cmm.eval_u8(p.map(|v| (v + 0.5).clamp(0.0, 4095.0) as u16));
+                for c in 0..3 {
+                    orow16[(x, c)] = to_u16(s16[c]);
+                    orow8[(x, c)] = s8[c];
+                }
+            }
+        });
+    (out16, out8)
 }
 
 /// Row `y` of the RPD field with the unsharp mask (`_unsharp`: x + amount *

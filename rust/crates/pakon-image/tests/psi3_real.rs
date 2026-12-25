@@ -11,7 +11,8 @@ use std::path::Path;
 
 use ndarray::Array3;
 use pakon_image::ansel::{cna, contrast, dpi::read_dpi, dra, flesh, fugc, sba, scp};
-use pakon_image::colour::{Balance, Falloff, Stages, Table, ToneScale};
+use pakon_image::cmm;
+use pakon_image::colour::{Balance, Falloff, Stages, ToneScale};
 use pakon_image::film::ProdTable;
 use pakon_image::nra::Nra;
 
@@ -198,11 +199,10 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
         compared[2] += 1;
     }
 
-    // The balanced pictures, which `rpd.pf` takes.
+    // The balanced pictures, and Kodak's 8-bit sRGB output (`PIColorAdjustPlanar`).
     let iso = ProdTable::read(&ProdTable::path(repo)).lookup(product as i32, generation as i32).map_or(0, |f| f.iso);
     let nra = Nra::load(&repo.join("oem/ansel"), iso).unwrap();
-    let table = Table::from_u8(52, pakon_image::RPD_TABLE_U8).unwrap();
-    let mut srgb = [0f64; 2];
+    let cmm = cmm::psi3();
     for (k, picture) in pictures.iter().enumerate() {
         let bal = Balance { gain: [1.0; 3], offset: total[k].map(f32::from) };
         let stages = Stages {
@@ -224,28 +224,6 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
             }
         };
         check("picture", picture.iter().map(|&v| v as u16).collect(), &format!("out_{:02}.u16", k + 1), w, h);
-        // Kodak's own sRGB (8-bit) of its picture, all sliders at 0. Our table is LittleCMS's of the same `rpd.pf`,
-        // so it is near and not the same: measured, not judged.
-        for name in [format!("{:02}.u16", k + 1)].iter().flat_map(|n| [n.clone(), format!("full_{n}")]) {
-            let (from, to) = match name.strip_prefix("full_") {
-                Some(n) => (format!("full_out_{n}"), format!("full_srgb_{n}")),
-                None => (format!("out_{name}"), format!("srgb_{name}")),
-            };
-            let Ok(real) = std::fs::read(dir.join(&to)) else { continue };
-            let rpd = u16s(&dir.join(from));
-            let n = rpd.len() / 3;
-            // Apart: the colours sRGB holds, and those it does not (Kodak's value is 0 or 255 in a channel), where
-            // the two colour engines cut differently.
-            let mut off = [(0u64, 0u64); 2];
-            for i in 0..n {
-                let ours = table.lookup([0, 1, 2].map(|c| rpd[c * n + i] as f32 / 4095.0));
-                let real = [0, 1, 2].map(|c| real[c * n + i]);
-                let o = &mut off[real.iter().any(|&v| v == 0 || v == 255) as usize];
-                (0..3).for_each(|c| *o = (o.0 + ((ours[c] * 255.0).round() as i64 - real[c] as i64).unsigned_abs(), o.1 + 1));
-            }
-            let [inside, outside] = off.map(|(sum, n)| sum as f64 / n.max(1) as f64);
-            srgb = [srgb[0].max(inside), srgb[1].max(outside)];
-        }
         let full = dir.join(format!("full_{:02}.u16", k + 1));
         if full.is_file() {
             let (size, planes) = (std::fs::read_to_string(dir.join("full.txt")).unwrap(), u16s(&full));
@@ -255,9 +233,31 @@ fn compare(repo: &Path, dir: &Path) -> (Vec<String>, [usize; 4]) {
             check("full-size picture", given, &format!("full_out_{:02}.u16", k + 1), w, h);
             compared[3] += 1;
         }
-    }
-    if srgb[0] > 0.0 {
-        eprintln!("sRGB: the worst picture is {:.2} levels of 255 off on average, {:.2} in colours outside sRGB", srgb[0], srgb[1]);
+        // Kodak's own 8-bit sRGB of its balanced picture (all sliders at 0): must match bit for bit.
+        for name in [format!("{:02}.u16", k + 1)].iter().flat_map(|n| [n.clone(), format!("full_{n}")]) {
+            let (from, to) = match name.strip_prefix("full_") {
+                Some(n) => (format!("full_out_{n}"), format!("full_srgb_{n}")),
+                None => (format!("out_{name}"), format!("srgb_{name}")),
+            };
+            let Ok(real) = std::fs::read(dir.join(&to)) else { continue };
+            let rpd = u16s(&dir.join(from));
+            let n = rpd.len() / 3;
+            let mut off = 0usize;
+            let mut worst = 0u8;
+            for i in 0..n {
+                let ours = cmm.eval_u8([0, 1, 2].map(|c| rpd[c * n + i]));
+                for c in 0..3 {
+                    let d = ours[c].abs_diff(real[c * n + i]);
+                    if d != 0 {
+                        off += 1;
+                        worst = worst.max(d);
+                    }
+                }
+            }
+            if off > 0 {
+                wrong.push(format!("sRGB {to}: {off} values differ, worst {worst}"));
+            }
+        }
     }
     (wrong, compared)
 }

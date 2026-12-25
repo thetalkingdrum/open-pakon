@@ -26,7 +26,7 @@ F-135+ stream facts come from serial 16402 (captures) and serial 138
 | IR plane | the IR block, flat-fielded against the open-gate IR | `ice.rs` (`ir_plane`) |
 | Framing | the OEM picture grid (`FN_iFramePictures`) | `framing.rs` (`frame_grid`) |
 | Dust removal | the OEM's Digital ICE, ported from `DMLDICELib.dll` (or our own, `PAKON_OEM_DICE=0`) | `dice.rs`, `ice.rs` |
-| Colour | density LUT → per-unit NegMatrix → 12-bit RPD → `rpd.pf` → sRGB | `colour.rs` (`render_oem`); slides `slide.rs` (`render_slide`) |
+| Colour | density LUT → per-unit NegMatrix → 12-bit RPD → Kodak CMM (`cmm.rs`) / `rpd.pf` → sRGB | `colour.rs` (`render_oem`), `cmm.rs`; slides `slide.rs` (`render_slide`) |
 | Balance | Ansel SBA + FOS, ported from `PakonIMAu.dll`, else a roll balance | `pakon-image/src/ansel/` (`sba.rs`, `fos.rs`, `scp.rs`, `pcode.rs`), `balance.rs` (`roll_balance`) |
 | Adjustments | the OEM `PIColorAdjustPlanar` arithmetic, saturation / B&W tone profiles | `colour.rs`, `adjust.rs` |
 | PSI 2.4 (per roll) | KCDFS balance, ported from PSI 2.4's `PakonIMAu.dll`, Kodak CMM to sRGB, EBP finishing | `ansel/kcdfs.rs`, `psi24.rs`, `ebp.rs` |
@@ -411,12 +411,17 @@ embedded in `pakon-image` (`assets/rpd.srgb52.u8`). It is applied
 trilinearly, so the output keeps 16-bit precision even though each node is
 8-bit. No auto-levels follow.
 
-PSI 3 itself makes the sRGB in `PIColorAdjustPlanar` (`0x10013bc0`): `rpd.pf`, then `unity.pf` (or a saturation /
-tone profile), then `srgb.pf`, through Kodak's own colour engine, to 8 bits. Run on the DLL's balanced pictures with every slider
-at 0 (`tests/psi3_real.rs` prints it), our table is about 1 level of 255 off on an ordinary picture and 3 on
-the worst (a deep blue sky). The big gaps, 20 to 40 levels of red, are blues and cyans that sRGB does not hold or barely
-holds: Kodak's red goes to 0, ours stays above. A 52³ table made of Kodak's own output is nearer (0.4 to 0.6 and 2.0), and
-PSI 2.4's `cmm65_u8.u8` is nearer on pictures but further over all colours. Neither is used.
+PSI 3 itself makes the sRGB in `PIColorAdjustPlanar` (`0x10013bc0`): `rpd.pf` → `unity.pf` (saturation,
+or a `sat*.pf` profile) → `unity.pf` (B&W tone, or a tone profile) → `srgb.pf`, through `kodakcms.dll`
+(the same CMM binary as PSI 2.4), to 8 bits. Internally `kodakcms.dll` collapses those four profiles into
+one 31³ extended-range linear grid (one node every 100 RPD codes, 0…3000) followed by a 4096-entry sRGB
+output curve, so out-of-gamut blues and cyans pass smoothly through the 0-clip edge before the curve is
+applied. For neutral PSI 3 renders (saturation 0, tone none), `pakon-image::cmm::psi3()` embeds that exact
+31³ grid (`assets/psi3_cmm31.u16`, 178 KB) and output curve (`assets/psi3_cmm31_curve.u16`, 8 KB): `eval_u8`
+matches `PIColorAdjustPlanar`'s 8-bit output bit for bit (0 differences on all captured rolls and full-size
+frames in `tests/psi3_real.rs`), while `eval_f32` evaluates the same grid and curve in floating point for
+smooth 16-bit TIFF exports. Non-zero saturation sliders and B&W tone profiles still re-link `rpd.pf`
+through LittleCMS at runtime.
 
 ### Film types [C]
 
@@ -902,8 +907,8 @@ being the scan request's option word (`this + 0x300`, set at TLB `+0x32128`). Th
 (`$UsePremiumColorPath = False`). So a default PSI 3 scan has no AutoTone stage at all: its tone is SBA + SCP
 and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Every Standard stage that changes
 the picture is now modelled (filmLut changes nothing; NRA, flesh, FUGC and falloff are below) and matches the
-real DLL pixel for pixel on whole rolls and on full-size frames (`tests/psi3_real.rs`; through our whole export,
-`psi3_exports_match_the_real_dll` in `pakon-roll`), up to the sRGB step (above). Not checked against an OEM scan from TLX yet.
+real DLL pixel for pixel on whole rolls and on full-size frames, including the final 8-bit sRGB output
+(`tests/psi3_real.rs`; through our whole export, `psi3_exports_match_the_real_dll` in `pakon-roll`). Not checked against an OEM scan from TLX yet.
 
 **NRA [C] (on; `PAKON_OEM_NRA=0` turns it off).** PSI 3's noise reduction, the first stage of the transform
 group: `exportNoise` (`FUN_101124e0`) appends it before the colour LUTs (filmLut, SCP, flesh, SBA), FUGC,

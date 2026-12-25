@@ -441,7 +441,7 @@ impl Env {
                 m
             }
         };
-        Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, engine.rpd_table()).ok()? })
+        Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, engine.rpd_table()).ok()?, cmm: engine.rpd_cmm() })
     }
 
     /// Whether [`oem_path_for`](Self::oem_path_for) gives `engine` a colour
@@ -534,6 +534,8 @@ pub struct Oem {
     pub negmat: Matrix,
     pub lut: Vec<f32>,
     pub table: Table,
+    /// Kodak's exact 31³ CMM (used on neutral PSI 3 renders when present; `None` falls back to `table`).
+    pub cmm: Option<&'static pakon_image::cmm::Cmm31>,
 }
 
 /// What `prescan` returns (the JSON the web app keeps).
@@ -815,7 +817,11 @@ pub fn oem_strip(
             Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
         }
     };
-    let out = colour::render_stages(small, &o.negmat, &o.lut, &o.table, &colour::Stages { scp_luts: scp.as_deref(), bal: Some(&b), ..Default::default() }, None, grey);
+    let stages = colour::Stages { scp_luts: scp.as_deref(), bal: Some(&b), ..Default::default() };
+    let out = match o.cmm {
+        Some(cmm) => colour::render_stages_with(small, &o.negmat, &o.lut, &stages, None, grey, |p| cmm.eval_f32(p)),
+        None => colour::render_stages(small, &o.negmat, &o.lut, &o.table, &stages, None, grey),
+    };
     (out, bal)
 }
 
@@ -2256,7 +2262,7 @@ mod tests {
             rpd_balance: None,
             profiles: PathBuf::new(),
             slide: None,
-            oem: Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, ColorEngine::Psi24.rpd_table_bytes()).unwrap() }),
+            oem: Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, ColorEngine::Psi24.rpd_table_bytes()).unwrap(), cmm: None }),
             lut: colour::c41_lut(),
             rpd_jpeg: None,
             shifts: Some(shifts),
@@ -2492,7 +2498,7 @@ mod tests {
         let mut negmat: Matrix = [[0.0; 10]; 3];
         (0..3).for_each(|c| negmat[c][c] = 1.0);
         let corners = (0..8).flat_map(|i| [i >> 2 & 1, i >> 1 & 1, i & 1].map(|v| v as f32)).collect();
-        Oem { negmat, lut: (0..16384).map(|i| i as f32 - 1.0).collect(), table: Table { n: 2, data: corners } }
+        Oem { negmat, lut: (0..16384).map(|i| i as f32 - 1.0).collect(), table: Table { n: 2, data: corners }, cmm: None }
     }
 
     /// Whole exports against the real `PakonIMAu.dll`: the pictures it was given laid on a ribbon as a scan lies,
@@ -2569,6 +2575,7 @@ mod tests {
                 let (w, h) = size.trim().split_once(' ').map(|(w, h)| (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap())).unwrap();
                 let crops = row_views(ribbon.view(), &req.frame_rows(ribbon.dim().0));
                 let renderer = Renderer::new(&env, &req, &crops, None, Some(plain_oem()), None).unwrap();
+                let srgb_renderer = Renderer::new(&env, &req, &crops, None, Some(Oem { cmm: Some(pakon_image::cmm::psi3()), ..plain_oem() }), None).unwrap();
                 for k in (0..frames).filter(|k| dir.join(format!("full_{:02}.u16", k + 1)).is_file()) {
                     let v = u16s(&dir.join(format!("full_{:02}.u16", k + 1)));
                     let real = u16s(&dir.join(format!("full_out_{:02}.u16", k + 1)));
@@ -2578,6 +2585,14 @@ mod tests {
                     let n = ours.indexed_iter().filter(|&((y, x, c), &v)| (v as f32 / 65535.0 * 4095.0).round() as u16 != real[(c * h + y) * w + x]).count();
                     if n > 0 {
                         wrong.push(format!("{name}: full-size frame {}: {n} values", k + 1));
+                    }
+                    let srgb_path = dir.join(format!("full_srgb_{:02}.u16", k + 1));
+                    if let Ok(real_srgb) = std::fs::read(&srgb_path) {
+                        let (_, ours_u8) = srgb_renderer.render(k, part.view(), None).unwrap();
+                        let n = ours_u8.indexed_iter().filter(|&((y, x, c), &v)| v != real_srgb[(c * h + y) * w + x]).count();
+                        if n > 0 {
+                            wrong.push(format!("{name}: full-size sRGB frame {}: {n} values", k + 1));
+                        }
                     }
                 }
             }
