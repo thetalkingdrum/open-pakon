@@ -18,8 +18,9 @@
 //! SbaBuildSCPLuts on the FOS results: three 4096-entry per-channel LUTs.
 //! The roll's analysis images and film base go through them, steps 1 and 2
 //! run again ("afterSCPLutSba", "afterSCPLutFos" in the OEM), and each frame
-//! goes through them before step 3. The render applies them to the RPD
-//! before the shift.
+//! goes through them before step 3. Its shift then takes the density of the
+//! round before the LUTs and the colour of the one after (FUN_10100260). The
+//! render applies the LUTs to the RPD before the shift.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use ndarray::{Array3, ArrayView3};
 pub use pakon_image::ansel::dpi::read_dpi;
 pub use pakon_image::ansel::picture::{analysis_image, analysis_image_sized, film_base, film_base_rpd, ANALYSIS_H, ANALYSIS_W, KCDFS_H, KCDFS_W};
 pub use pakon_image::ansel::sba::{dpi_for, sba_dir, SOURCE_NEGATIVE_35};
-pub use pakon_image::ansel::scp::{apply as apply_scp, scp_dpi, ScpLuts, ScpParams};
+pub use pakon_image::ansel::scp::{apply as apply_scp, identity, scp_dpi, ScpLuts, ScpParams};
 use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, check, fail, le_i16s, le_u32s, set_eax, AnselState, Crt};
@@ -46,6 +47,11 @@ const F_BUILD_SCP_LUTS: u32 = 0x1028_7EB0;
 /// (FUN_10213860, peaks among the columns' means) is left out: it is slow here, and only labels the
 /// result (+0x3bd0 -> +0x38e0, after Preference).
 const CROP: [std::ops::Range<u32>; 2] = [0x1021_8335..0x1021_83CB, 0x1021_83DD..0x1021_8790];
+/// ColorNegativePath's choice of the final shift (FUN_10100260), from where it has both rounds' shifts and the
+/// SCP LUT settings until it has written the result.
+const COMBINE: std::ops::Range<u32> = 0x1010_0492..0x1010_10AC;
+/// `ntdChoice` and `ctdChoice` as the shipped SCPLut .dpi has them: ANS_LUT_FIRST_PASS, ANS_SECOND_PASS.
+const COMBINE_CHOICE: [i16; 2] = [1, 2];
 /// The global AnsError pointer that means success (null here: its initializer has not run).
 const NO_ERROR: u32 = 0x106B_5BD4;
 
@@ -414,41 +420,106 @@ impl Sba {
     }
 }
 
-/// One roll's OEM scene balance, frame by frame: the roll stage (FOS over
-/// the first `maxFramesToFos` roll frames) runs once, then each frame's
-/// shift costs one pass 1 + pass 2. With fewer than `mff` roll frames each
-/// frame is balanced on its own (FOS off), as the OEM does.
-pub struct RollBalance {
-    s: Sba,
+/// One round of the balance: the scene's film base and the roll's FOS results (none: each frame on its own).
+struct Round {
     dmin: Option<[i64; 3]>,
     fos_out: Option<u32>,
+    /// `pass1` impl pointers from the FOS stage (each consumed at most once by `pass2`).
+    impls: Vec<Option<u32>>,
+}
+
+impl Round {
+    fn new(s: &mut Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, luts: Option<&ScpLuts>) -> Result<Round, String> {
+        let impls = roll
+            .iter()
+            .map(|f| match luts {
+                Some(l) => s.pass1(apply_scp(f.view(), l).view(), true, dmin),
+                None => s.pass1(f.view(), true, dmin),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fos_out = Some(s.fos(&impls)?);
+        Ok(Round { dmin, fos_out, impls: impls.into_iter().map(Some).collect() })
+    }
+
+    /// The frame's shift; `idx`: its place in the roll, to use the `pass1` result of [`Round::new`] if it is left.
+    fn shift(&mut self, s: &mut Sba, frame: ArrayView3<i16>, idx: Option<usize>) -> Result<[i16; 3], String> {
+        let Some(fos_out) = self.fos_out else {
+            let imp = s.pass1(frame, false, self.dmin)?;
+            return s.preference(imp, 0);
+        };
+        let imp = match idx.and_then(|j| self.impls.get_mut(j)).and_then(Option::take) {
+            Some(imp) => imp,
+            None => s.pass1(frame, true, self.dmin)?,
+        };
+        s.pass2(imp, fos_out)
+    }
+}
+
+/// Runs [`COMBINE`]: the SCP LUTs as the code finds them, and its stack.
+struct Combine {
+    luts: u32,
+    stack: u32,
+}
+
+impl Combine {
+    fn new(e: &mut Emulator, luts: &[[u16; 4096]; 3]) -> Result<Combine, String> {
+        let bytes: Vec<u8> = luts.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let data = e.alloc(bytes.len() as u32, Some(&bytes))?;
+        // {entries, channels, data}, behind the capability's and its implementation's +0x10 (FUN_10122150).
+        let table = e.alloc(8, Some(&le_u32s(&[4096 | 3 << 16, data])))?;
+        let inner = e.alloc(0x14, Some(&le_u32s(&[0, 0, 0, 0, table])))?;
+        let luts = e.alloc(0x14, Some(&le_u32s(&[0, 0, 0, 0, inner])))?;
+        Ok(Combine { luts, stack: e.alloc(0x1000, None)? + 0x800 })
+    }
+
+    fn run(&self, e: &mut Emulator, first: [i16; 3], second: [i16; 3]) -> Result<[i16; 3], String> {
+        let (sp, out) = (self.stack, self.stack + 0x400);
+        e.write(sp + 0x10, &le_i16s(&first))?;
+        e.write(sp + 0x1C, &le_i16s(&second))?;
+        e.write(sp + 0x84, &le_i16s(&COMBINE_CHOICE))?;
+        e.write(sp + 0xB8, &le_u32s(&[self.luts, out]))?;
+        e.run(COMBINE, &[(RegisterX86::ESP, sp), (RegisterX86::EBP, self.luts), (RegisterX86::EDI, 1)])?;
+        let s = e.s16(out, 3);
+        Ok([s[0], s[1], s[2]])
+    }
+}
+
+/// One roll's OEM scene balance, frame by frame: the roll stage (FOS over
+/// the first `maxFramesToFos` roll frames) runs once, then each frame's
+/// shift costs one pass 1 + pass 2 (two of each with the SCP stage). With fewer than `mff` roll
+/// frames each frame is balanced on its own (FOS off), as the OEM does.
+pub struct RollBalance {
+    s: Sba,
     scp: Option<ScpLuts>,
-    /// Post-SCP `pass1` impl pointers from the final FOS pass (each consumed at most once by `pass2`).
-    fos_impls: Vec<Option<u32>>,
+    /// The round before the SCP LUTs, when they are there.
+    first: Option<Round>,
+    /// The round whose shift counts (its colour only, with `combine`).
+    last: Round,
+    /// Puts the shift together from both rounds, when the SCP stage is on.
+    combine: Option<Combine>,
 }
 
 impl RollBalance {
     /// `scp`: run the SCP stage when the roll has a FOS (as the OEM: without FOS results it has no input).
     pub fn new(sba: Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, scp: Option<&ScpParams>) -> Result<RollBalance, String> {
         let mut s = sba;
+        let scp = scp.filter(|p| p.use_scp);
         let (mff, max_fos) = (s.dpi_short(0x3C), s.dpi_short(0x3E));
-        let take = max_fos.max(0) as usize;
         if (roll.len() as i64) < (mff as i64).max(1) {
-            return Ok(RollBalance { s, dmin, fos_out: None, scp: None, fos_impls: Vec::new() });
+            // The LUTs change nothing then, but the DLL still puts the shift together from both (equal) rounds.
+            let combine = scp.map(|_| Combine::new(&mut s.e, &identity())).transpose()?;
+            return Ok(RollBalance { s, scp: None, first: None, last: Round { dmin, fos_out: None, impls: Vec::new() }, combine });
         }
-        let impls = roll.iter().take(take).map(|f| s.pass1(f.view(), true, dmin)).collect::<Result<Vec<_>, _>>()?;
-        let fos_out = s.fos(&impls)?;
-        let Some(p) = scp.filter(|p| p.use_scp) else {
-            return Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: None, fos_impls: impls.into_iter().map(Some).collect() });
+        let roll = &roll[..roll.len().min(max_fos.max(0) as usize)];
+        let first = Round::new(&mut s, roll, dmin, None)?;
+        let Some(p) = scp else {
+            return Ok(RollBalance { s, scp: None, first: None, last: first, combine: None });
         };
-        let luts = s.scp_luts(fos_out, p)?;
+        let luts = s.scp_luts(first.fos_out.unwrap(), p)?;
         let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
-        let impls = roll.iter().take(take).map(|f| {
-            let mapped = apply_scp(f.view(), &luts);
-            s.pass1(mapped.view(), true, dmin)
-        }).collect::<Result<Vec<_>, _>>()?;
-        let fos_out = s.fos(&impls)?;
-        Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: Some(luts), fos_impls: impls.into_iter().map(Some).collect() })
+        let last = Round::new(&mut s, roll, dmin, Some(&luts))?;
+        let combine = Some(Combine::new(&mut s.e, &luts)?);
+        Ok(RollBalance { s, scp: Some(luts), first: Some(first), last, combine })
     }
 
     /// The roll's SCP LUTs, when the stage ran.
@@ -463,35 +534,21 @@ impl RollBalance {
 
     /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
     pub fn shift(&mut self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
-        let mapped = self.scp.as_ref().map(|l| apply_scp(frame, l));
-        let frame = match &mapped {
-            Some(m) => m.view(),
-            None => frame.view(),
-        };
-        let s = &mut self.s;
-        match self.fos_out {
-            None => {
-                let imp = s.pass1(frame, false, self.dmin)?;
-                s.preference(imp, 0)
-            }
-            Some(fo) => {
-                let imp = s.pass1(frame, true, self.dmin)?;
-                s.pass2(imp, fo)
-            }
-        }
+        self.shift_reusing(frame, None)
     }
 
-    /// Like [`Self::shift`], reusing the `pass1` result already computed for `roll[roll_idx]`
+    /// Like [`Self::shift`], reusing the `pass1` results already computed for `roll[roll_idx]`
     /// during [`Self::new`] (when available and not yet consumed by `pass2`).
     fn shift_reusing(&mut self, frame: ArrayView3<i16>, roll_idx: Option<usize>) -> Result<[i16; 3], String> {
-        if let (Some(fo), Some(j)) = (self.fos_out, roll_idx) {
-            if let Some(slot) = self.fos_impls.get_mut(j) {
-                if let Some(imp) = slot.take() {
-                    return self.s.pass2(imp, fo);
-                }
-            }
-        }
-        self.shift(frame)
+        let mapped = self.scp.as_ref().map(|l| apply_scp(frame, l));
+        let picture = mapped.as_ref().map_or_else(|| frame.view(), |m| m.view());
+        let last = self.last.shift(&mut self.s, picture, roll_idx)?;
+        let Some(combine) = &self.combine else { return Ok(last) };
+        let first = match &mut self.first {
+            Some(r) => r.shift(&mut self.s, frame, roll_idx)?,
+            None => last,
+        };
+        combine.run(&mut self.s.e, first, last)
     }
 }
 
@@ -531,7 +588,7 @@ pub fn roll_balance(
             } else if roll_slice.get(i).is_some_and(|r| r == f) {
                 Some(i)
             } else {
-                roll_slice.iter().enumerate().find(|&(j, r)| rb.fos_impls.get(j).is_some_and(Option::is_some) && r == f).map(|(j, _)| j)
+                roll_slice.iter().enumerate().find(|&(j, r)| rb.last.impls.get(j).is_some_and(Option::is_some) && r == f).map(|(j, _)| j)
             };
             rb.shift_reusing(f.view(), matched).map(|s| s.map(|v| v as f32))
         })

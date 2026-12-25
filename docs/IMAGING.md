@@ -579,7 +579,8 @@ strip): `PIAnselStartNewRoll(strip, mode)`, `PIAnselAddScene` per picture
 roll. The AddScene struct (`PakonIMAu` `FUN_10002290`) carries sourceType 1
 (35 mm negative) and metric 1 (PD12) for modes 1–3, 3 (35 mm chrome) for
 mode 4, 5 (camera) for mode 0; for negatives also `dmin` (the strip's film
-base in RPD), `productCode` and `genCode` (the strip's DX code, −1 = none).
+base in RPD), `productCode` and `genCode` (the strip's DX code, 0 when none was read;
+the DLL leaves a −1 out of the scene, and without them runs no FOS).
 `PakonIMAu` `FUN_10001e70` maps the mode to a processing path: 0
 "DC-Premium", 1/2 "CN-Enhanced", 3 "CN-Lockbeam", 4 "CP-Balance".
 
@@ -633,14 +634,27 @@ as PSI 2.4's `SbaBuildSCPLuts` (`0x1022b250`): on the same inputs the two
 build identical LUTs (`pakon-oem`'s `kcdfs::tests::psi3_scp_builder_matches_psi24`). When
 FOS finds too few near-neutral samples it reports no grey axis (shorts 9 and
 11 are 0) and the LUTs stay near the identity; a roll too short for FOS has
-no SCP stage. The order of the second pass is inferred from the OEM's names
-and `ntdChoice` / `ctdChoice` (`ANS_LUT_FIRST_PASS` / `ANS_SECOND_PASS`),
-which are not traced further [INF]. On one 24-frame roll (serial 138) the
-LUTs' gains were R 1.15, G 0.91, B 0.96, and frames came out a little darker
+no SCP stage.
+
+The frame's shift is then put together from both rounds (`FUN_10100260`) [C],
+as `ntdChoice` and `ctdChoice` say: the density (N) is the first round's
+shift taken through the LUTs (`ANS_LUT_FIRST_PASS`), the colour (GM, ILL) the
+second round's (`ANS_SECOND_PASS`), in whole codes about 1550. So the second
+round corrects only colour. A roll too short for FOS goes the same way with
+LUTs that change nothing, which moves a shift by a code or so. The port and
+the host both left this step out at first and agreed with each other; the real
+DLL's captures showed it (below). It moves whole rolls: frames of one roll by
+−13 to −43 codes, of another by −18 to +11. The host now runs Kodak's own
+instructions for it (`0x10100492`-`0x101010ac`). On one 24-frame roll (serial 138), before
+this step was added, the LUTs' gains were R 1.15, G 0.91, B 0.96, and frames came out a little darker
 and less green (mean −2.5 / −10.8 / −8.4 levels in 8-bit).
 
-Not modelled: each strip as its own Ansel roll, and the positive mode. Not yet compared against OEM
-output for the same film. By eye (serial 3054): a roll whose film base was
+Checked against the real `PakonIMAu.dll`, run through its own Ansel workflow under Wine on two rolls of 36
+frames and variants of them (`pakon-image/tests/psi3_real.rs`): SCP LUTs, shifts and flesh results are
+exact, and so are CNA, DRA and ContrastAdjust on the picture the DLL gave them. That picture has the lens
+falloff in it already; ours goes to CNA without it.
+
+Not modelled: each strip as its own Ansel roll, and the positive mode. By eye (serial 3054): a roll whose film base was
 off-nominal (red ~0.15 D low), which the roll balance below left strongly
 blue, comes out neutral with natural skin and whites; a warm roll keeps its
 colour and gains per-frame exposure.
@@ -1401,6 +1415,8 @@ with their shifts.
 - The gated integration test `tests/psi24_ref.rs` runs the same frames against `PAKON_PSI24_REF=<1.look dir>`.
 - `tests/kcdfs_real.rs` runs the KCDFS port on the thumbnails given to the real DLL on Windows and wants its SCP LUTs and
   shifts exactly (`PAKON_PSI24_KCDFS=<capture dir>`; one real roll of 25 frames, the shifts of 19 of them asked for).
+- `tests/psi3_real.rs` does the same for PSI 3 on whole rolls given to the real DLL under Wine: SCP LUTs, shifts,
+  flesh results, and Premium's tone curves (`PAKON_PSI3_REAL=<capture dir>`, one folder in it per roll).
 
 `psi24_tables <harness out dir> [<output dir>]`: reorders the CMM harness output into `cmm65.u16` and `cmm65_u8.u8`
 and checks them against the committed tables (exit 1 on a difference); with an output dir it also writes them there.

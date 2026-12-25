@@ -838,6 +838,8 @@ pub struct RollBalance {
     dmin: Option<[i64; 3]>,
     fos: Option<Fos>,
     scp: Option<ScpLuts>,
+    /// The film base and FOS of the round before the SCP LUTs, when that stage is on.
+    before: Option<(Option<[i64; 3]>, Option<Fos>)>,
 }
 
 impl RollBalance {
@@ -845,20 +847,22 @@ impl RollBalance {
     /// roll has a FOS (as the OEM: without FOS results it has no input).
     pub fn new(balance: Balance, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, scp: Option<&ScpParams>) -> Result<RollBalance, String> {
         if (roll.len() as i64) < (balance.film.min_frames as i64).max(1) {
-            return Ok(RollBalance { balance, dmin, fos: None, scp: None });
+            let before = scp.filter(|p| p.use_scp).map(|_| (dmin, None));
+            return Ok(RollBalance { balance, dmin, fos: None, scp: None, before });
         }
         let roll = &roll[..roll.len().min(balance.film.max_frames.max(0) as usize)];
         let frames = roll.iter().map(|f| balance.pass1(f.view(), dmin)).collect::<Result<Vec<_>, _>>()?;
         let fos = balance.fos(&frames)?;
         let Some(p) = scp.filter(|p| p.use_scp) else {
-            return Ok(RollBalance { balance, dmin, fos: Some(fos), scp: None });
+            return Ok(RollBalance { balance, dmin, fos: Some(fos), scp: None, before: None });
         };
         // "afterSCPLutSba", "afterSCPLutFos": again on the straightened roll.
         let luts = scp::build(fos.axis_words(), fos.dmin, p)?;
+        let before = Some((dmin, Some(fos)));
         let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
         let frames = roll.iter().map(|f| balance.pass1(scp::apply(f.view(), &luts).view(), dmin)).collect::<Result<Vec<_>, _>>()?;
         let fos = balance.fos(&frames)?;
-        Ok(RollBalance { balance, dmin, fos: Some(fos), scp: Some(luts) })
+        Ok(RollBalance { balance, dmin, fos: Some(fos), scp: Some(luts), before })
     }
 
     /// The roll's SCP LUTs, when the stage ran.
@@ -869,10 +873,17 @@ impl RollBalance {
     /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
     pub fn shift(&self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
         let mapped = self.scp.as_ref().map(|l| scp::apply(frame, l));
-        let frame = mapped.as_ref().map_or_else(|| frame.view(), |m| m.view());
-        match &self.fos {
-            None => self.balance.alone(frame, self.dmin),
-            Some(fos) => self.balance.pass2(&mut self.balance.pass1(frame, self.dmin)?, fos),
+        let second = self.round(mapped.as_ref().map_or_else(|| frame.view(), |m| m.view()), self.dmin, self.fos.as_ref())?;
+        let Some((dmin, fos)) = &self.before else { return Ok(second) };
+        // Without a FOS the LUTs change nothing, but the DLL still puts the shift together from both rounds.
+        let Some(luts) = &self.scp else { return Ok(scp::combine(second, second, &scp::identity())) };
+        Ok(scp::combine(self.round(frame, *dmin, fos.as_ref())?, second, luts))
+    }
+
+    fn round(&self, frame: ArrayView3<i16>, dmin: Option<[i64; 3]>, fos: Option<&Fos>) -> Result<[i16; 3], String> {
+        match fos {
+            None => self.balance.alone(frame, dmin),
+            Some(fos) => self.balance.pass2(&mut self.balance.pass1(frame, dmin)?, fos),
         }
     }
 }
