@@ -16,9 +16,9 @@ gaps that remain.
 
 Each port was checked at four progressively stricter levels:
 
-1. **Unit & regression tests** (`pakon-image`, `pakon-roll`): boundary
-   cases, fast/slow path agreement, synthetic edge cases, and pinned
-   decisions.
+1. **Unit & regression tests** (`pakon-image`, `pakon-roll`,
+   `psi24_real_decisions.rs`): boundary cases, fast/slow path agreement,
+   synthetic edge cases, and pinned decisions on real OEM raws.
 2. **Unicorn DLL parity** (`pakon-oem/tests/native.rs`,
    `pakon-oem/tests/dice_native.rs`): runs the ported Rust code side by
    side against the original 32-bit x86 DLL functions under Unicorn, at
@@ -33,13 +33,13 @@ Each port was checked at four progressively stricter levels:
      a shipped `.dpi`/`.su` key, `TLB.dll` caller disassembly, or
      line-level proof for every skipped branch).
 4. **Real-DLL captures (Wine / Windows)** (`psi3_real.rs`, `psi24_ref.rs`,
-   `kcdfs_real.rs`, `psi24_real_decisions.rs`, `pakon-roll` export
-   tests): drives the unmodified DLLs through their own public APIs
-   (`PIBegin` → `PIAnselStartNewRoll` → `PIAnselAddScene` →
-   `PIAnselEndRoll` → `PIAnselAnalyzeRoll` →
-   `PIAnselColorSceneBalancePlanar` / `PIColorAdjustPlanar`, `PIKcdfs*`, `PIColorSceneBalanceColNegPlanar`,
-   `SpCombineXforms` / `SpEvaluate`) and compares every intermediate and
-   final output with zero tolerance.
+   `kcdfs_real.rs`, `pakon-roll` export tests): drives the unmodified
+   DLLs through their own public APIs (`PIBegin` → `PIAnselStartNewRoll`
+   → `PIAnselAddScene` → `PIAnselEndRoll` → `PIAnselAnalyzeRoll` →
+   `PIAnselColorSceneBalancePlanar` / `PIColorAdjustPlanar`, `PIKcdfs*`,
+   `PIColorSceneBalanceColNegPlanar`, `SpCombineXforms` / `SpEvaluate`)
+   and compares every intermediate and final output with zero tolerance
+   (except the 5 approximate saturation/tone captures).
 
 ### The shared blind spot
 
@@ -71,15 +71,16 @@ check for the shadow-memory checker.
 
 ### PSI 3 (`PakonIMAu.dll` + `kodakcms.dll`)
 
-Verified against 26 rolls captured under Wine — two real 36-frame rolls
-and 24 variants of them, including painted fogged ends and 80 synthetic
-low-aggressiveness frames (324 Standard frames, 264 Premium frames, 6
-full-size 3062×2000 exports, 208 sRGB pictures, 144 `ToneHelper` decision
-logs, and 12 slider captures): **0 differences** on all 12-bit RPD
-outputs, intermediate analyses, and neutral or brightness/contrast/RGB-slider
-8-bit sRGB outputs (7 exact slider captures; the 5 saturation/B&W-tone
-captures are approximate by design, mean error 0.24–0.69 levels, see
-below).
+Verified against 26 rolls captured under Wine: two real 36-frame rolls,
+variants of them (some with painted fog or colour patches), and made
+blank frames (104 of the 264 Premium frames). 80 of the Premium frames,
+all altered or made, are rated low aggressiveness (324 Standard frames,
+264 Premium frames, 6 full-size 3062×2000 exports, 208 sRGB pictures,
+144 `ToneHelper` decision logs, and 12 slider captures): **0
+differences** on all 12-bit RPD outputs, intermediate analyses, and
+neutral or brightness/contrast/RGB-slider 8-bit sRGB outputs (7 exact
+slider captures; the 5 saturation/B&W-tone captures are approximate by
+design, mean error 0.24–0.69 levels, see below).
 
 | Area | DLL address / source | Bug or quirk found | Effect & fix | Pinned by |
 |---|---|---|---|---|
@@ -96,7 +97,8 @@ below).
 | Blank frames & `ToneHelper` rounding | `FUN_101db890` (`AllOnTree1`), `FUN_101db020`, `FUN_10278df0`, `FUN_10278730` | Blank frames (`stddev < 1.0`) still walk `AllOnTree1`; with zero edge pixels, `0/0` NaN fails `<` checks so aggressiveness ends **high** (`stddev == 1.0` is high too). The 6 tree measures must round and sum in the DLL's exact 32-bit float order. | Old arithmetic differed on 89 of 144 frames; now bit-exact on all 6 measures across all 144 frames in `tree.txt`. | `psi3_real`, `contrast::tests` |
 | PFD pyramid & blur | `FUN_100aa3c0` | DLL resizes the level count on a dropped copy, so PFD always runs 8 levels regardless of image size. Blur uses integer `/16384` arithmetic and `B - R` chroma sign (affects rounding by ~1 code). Parity requires 53-bit x87 (`int(5 * 1.4)` differs at 64-bit). | 184/184 PFD frames (+ 2 full-size 3062×2000 PFD exports) bit-exact in 12-bit RPD (264/264 Premium frames total including AST). | `psi3_real`, `pakon-oem --lib pfd` |
 | RPD → sRGB CMM | `PIColorAdjustPlanar` (`0x10013bc0`), `kodakcms.dll` | PSI 3 ships the exact same `kodakcms.dll` as PSI 2.4 (`SHA-1 00a7f62445eb193e26a8121450536874a8cc7cfd`) and combines 4 profiles (`rpd.pf → unity.pf → unity.pf → srgb.pf`) into one 31³ grid + 4096-entry curve. Replacing LittleCMS's 52³ table eliminated mean errors of 1–3 levels (up to ~42 levels on single saturated colours). | Embedded `psi3_cmm31.u16` + `psi3_cmm31_curve.u16` in `cmm.rs`. `eval_u8` is bit-exact (0 / 8,699,904 diffs on real frames, 0 / 843,648 on grid); `eval_f32` gives smooth 16-bit TIFFs (~0.26 u8 brighter in shadows). | `psi3_real`, `cmm::tests`, `psi3_production_path_uses_kodak_cmm` |
-| User sliders (8-bit) & saturation/tone | `0x10014910..0x10014937` | Brightness, contrast, and RGB offsets use truncating integer arithmetic (`rpd_user_i32`). Saturation/B&W tone keep Kodak's CMM via `cmm(p) + (adjusted_table(p) - base_table(p))` (0.24–0.69 MAE across the 5 saturation/tone captures, eliminating the colour-engine jump). **Intentional divergence:** DLL has a clipping-loop bug at `0x10014910..0x10014937` when contrast is non-zero and 1–2 channels have 0 net offset (stops advancing after first in-range value, leaving codes >4095 unclipped; with contrast `+100` from RPD `3975`, at the `+1000` end from `3248`; our real pictures reach `2809`). We keep clean `0..=4095` clamping. | 0 diffs on all 7 neutral/brightness/contrast/RGB slider captures in `tools/sliders`; 5 saturation/tone captures within test limits. | `psi3_sliders_match_the_real_dll`, `rpd_user_i32_matches_dll_integer_rules` |
+| User sliders (8-bit) & saturation/tone | `PIColorAdjustPlanar` (`0x10013bc0`) | Brightness, contrast, and RGB offsets use truncating integer arithmetic (`rpd_user_i32`; see next row for one DLL clipping bug not copied). Saturation/B&W tone keep Kodak's CMM via `cmm(p) + (adjusted_table(p) - base_table(p))` (0.24–0.69 MAE across the 5 saturation/tone captures, eliminating the colour-engine jump). | 0 diffs on all 7 neutral/brightness/contrast/RGB slider captures in `tools/sliders`; 5 saturation/tone captures within test limits. | `psi3_sliders_match_the_real_dll`, `rpd_user_i32_matches_dll_integer_rules` |
+| Kodak bug, not copied: contrast clipping | `0x10014910..0x10014937` | With contrast non-zero and 1–2 channels at 0 net offset (brightness included), the DLL's clipping loop stops advancing at the first in-range value, so later codes above 4095 stay unclipped. | **Intentional divergence:** we always clamp to `0..=4095`. Only reachable from RPD `3975` at contrast `+100`, or `3248` at the `+1000` end; our real pictures reach `2809`. | `rpd_user_i32_matches_dll_integer_rules` |
 
 ### PSI 2.4 (`oem/psi24/PakonIMAu.dll` + `kodakcms.dll`)
 
@@ -207,7 +209,7 @@ test binary compiled with another checkout's `CARGO_MANIFEST_DIR`.
 | Core workspace | `cargo test --locked --workspace --exclude pakon-oem --exclude pakon-app` | All unit tests, synthetic golden hashes, web API, framing, decode, colour, PSI 3 & PSI 2.4 production paths. |
 | App build & test | `cargo build --locked -p pakon-app && cargo test --locked -p pakon-app` | Full desktop app compiles without `pakon-oem` / Unicorn. |
 | Unicorn OEM parity | `cargo test --locked -p pakon-oem` | Bit-exact parity against `PakonIMAu.dll` (PSI 3 & PSI 2.4) and `DMLDICELib.dll` at 53-bit and 64-bit x87 precision (44 tests on `native-complete`, 42 on native-ports). |
-| PSI 3 real DLL | `PAKON_PSI3_REAL=<dir> cargo test --locked -p pakon-image --test psi3_real` + `cargo test --locked -p pakon-roll --lib psi3_exports` | 26 Wine-captured rolls (variants of 2 real rolls), 208 sRGB pictures, 144 `ToneHelper` logs, 6 full-size exports, 7 slider captures (0 diffs) + 5 saturation/tone captures (within test limits, 0.24–0.69 MAE). |
+| PSI 3 real DLL | `PAKON_PSI3_REAL=<dir> cargo test --locked -p pakon-image --test psi3_real` + `cargo test --locked -p pakon-roll --lib psi3_exports` | 26 Wine-captured rolls (2 real rolls, variants of them, and made blank frames), 208 sRGB pictures, 144 `ToneHelper` logs, 6 full-size exports, 7 slider captures (0 diffs) + 5 saturation/tone captures (within test limits, 0.24–0.69 MAE). |
 | PSI 2.4 `1.look` + `film2b` | `PAKON_PSI24_REF=<1.look> PAKON_PSI24_FILM=<film2b> cargo test --locked -p pakon-image --test psi24_ref` | 4-frame `1.look` exact render + KCDFS parity, plus 8-frame `psi24-film2b` pre-EBP `s0` and final render parity. |
 | PSI 2.4 KCDFS real DLL | `PAKON_PSI24_KCDFS=<kcdfs dir> cargo test --locked -p pakon-image --test kcdfs_real` | 25-frame Windows KCDFS roll (19 queried frames): SCP LUTs + all queried frame shifts — 0 diffs. |
 | PSI 2.4 OEM decisions | `PAKON_OEM_RAWS=<dir> cargo test --locked -p pakon-image --test psi24_real_decisions` | Pins `hq_params` / `hq_params_fast` across multi-threaded loops on real Base 16 raws. |
