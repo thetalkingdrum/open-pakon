@@ -1621,7 +1621,7 @@ roll DICE changed 0.00–0.01% of pixels where ours changed
 
 **Slides** get dust removal as colour negative does. On five
 E-6 rolls (four on the base F-135, one on the F-135+) it rebuilds 0.1–1% of
-each frame, the dust. One base F-135 roll rebuilds 9–22%: its blown
+each frame, the dust. One base F-135 roll rebuilds 9–21%: its blown
 highlights, where the IR plane falls ~7%, lose their grain. The cause is
 open; the measurements are in [SLIDE_ICE.md](SLIDE_ICE.md).
 
