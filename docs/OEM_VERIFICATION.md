@@ -35,9 +35,9 @@ Each port was checked at four progressively stricter levels:
 4. **Real-DLL captures (Wine / Windows)** (`psi3_real.rs`, `psi24_ref.rs`,
    `kcdfs_real.rs`, `psi24_real_decisions.rs`, `pakon-roll` export
    tests): drives the unmodified DLLs through their own public APIs
-   (`PIBegin` → `PIAnselStartNewRoll` → `AddScene` → `EndRoll` →
-   `AnalyzeRoll` → `PIAnselColorSceneBalancePlanar` /
-   `PIColorAdjustPlanar`, `PIKcdfs*`, `PIColorSceneBalanceColNegPlanar`,
+   (`PIBegin` → `PIAnselStartNewRoll` → `PIAnselAddScene` →
+   `PIAnselEndRoll` → `PIAnselAnalyzeRoll` →
+   `PIAnselColorSceneBalancePlanar` / `PIColorAdjustPlanar`, `PIKcdfs*`, `PIColorSceneBalanceColNegPlanar`,
    `SpCombineXforms` / `SpEvaluate`) and compares every intermediate and
    final output with zero tolerance.
 
@@ -62,9 +62,10 @@ captures:
 5. Round-2 starting film base from round-1 FOS (`c01fb2a`)
 
 A separate host-only bug — KCDFS's `createAlgData` statistics buffer
-allocated as `16` bytes instead of `0x70` — was caught by the
-shadow-memory checker (`f3bc9ab`, and independently `fb4eb0d` on
-`psi24-fixes`).
+allocated as `16` bytes instead of `0x70` — was caught earlier via a
+43-frame synthetic parity roll (`f3bc9ab`) and moved-box KCDFS shift
+mismatches (`fb4eb0d` on `psi24-fixes`), and later used as a calibration
+check for the shadow-memory checker.
 
 ## Bugs and DLL quirks found
 
@@ -82,8 +83,8 @@ below).
 
 | Area | DLL address / source | Bug or quirk found | Effect & fix | Pinned by |
 |---|---|---|---|---|
-| FOS parameters | `0x1028f278` (in helper `0x1028f250`, called from `0x1028f86b` in `FUN_1028f570` / `SbaCalcFosResults`) | Host passed only an 8-byte struct where the DLL reads past `+0x24` for the full FOS parameter block. | Short PSI 3 rolls changed; fixed in host and port. | `far_frames_match_the_dll` |
-| Pass-1 fogged-column crop | `FUN_10218110` / `FUN_102136c0` | `AnsSbaCapabilityImpl::analyzePass1` counts columns with `R > fpo[0] + fog + 100` (`1979`) in `>= ftol(rows * 0.9 + 0.5)` rows; if `0 < share <= 55%` and `>= 36` columns remain, drops that many columns from the right (if first fogged col is past middle) else left. Host skipped the wrapper. | Shifted fogged frames by >200 RPD codes. Ported `Fogged::cut`; host now runs `0x10218335..0x102183CB` and `0x102183DD..0x10218790` (skipping only result labeling `FUN_10213860`), passing `imp` at `[ebp-0x20]`, `0x106b5bd4` at `[ebp-0x14]`, `EAX = 0`. | `fogged_ends_match_the_dll`, `fogged_limits_match_the_dll` |
+| FOS parameters | `0x1028f278` (in helper `0x1028f250`, called from `0x1028f86b` in `FUN_1028f570` / `SbaCalcFosResults`) | Host passed only an 8-byte struct where the DLL reads `+0x1c..=+0x24` for the full FOS parameter block. | Short PSI 3 rolls changed; fixed in host and port. | `far_frames_match_the_dll` |
+| Pass-1 fogged-column crop | `FUN_10218110` / `FUN_102136c0` | `AnsSbaCapabilityImpl::analyzePass1` counts columns with `R > fpo[0] + fog + 100` (`1979`) in `>= ftol(rows * 0.9 + 0.5)` rows; if `0 < share <= 55%` and `>= 36` columns remain, drops that many columns from the right (if first fogged col is past middle) else left. Host skipped the wrapper. | Shifted fogged frames by >200 RPD codes. Ported `Fogged::cut`; host now runs `0x10218335..0x102183CB` and `0x102183DD..0x10218790` (skipping only result labeling `FUN_10213860`), passing `imp` at `[ebp-0x20]`, the `u32` at `0x106b5bd4` (`0`) at `[ebp-0x14]`, and `EAX = 0`. | `fogged_ends_match_the_dll`, `fogged_limits_match_the_dll` |
 | Sample grid & SFS validation | `FUN_1028ceb0`, `FUN_102b7280` | Narrow pictures wrap cell reads into the next row and only fail if the last pixel is out of bounds; cell mean `> 32000` returns an error; SFS rejects malformed hue tables. | Matched row-wrap, error threshold, and `FUN_102b7280` validation in `sba.rs` and `sfs.rs`. | `native.rs` |
 | Two-round shift combination | `FUN_10100260` (`0x10100492..0x101010AC`) | `SCPLut-*.dpi` sets `ntdChoice = 1` (`ANS_LUT_FIRST_PASS`) and `ctdChoice = 2` (`ANS_SECOND_PASS`). Density `N` comes from round 1 mapped through the SCP LUTs; colour `(GM, ILL)` comes from round 2; opponent transform uses `sqrt(2/3/6) * 100000`, half-away-from-zero rounding, 16-bit wrapping, and unified LUT block indexing. Also runs with SCP off (identity LUTs, moving shifts by ~1 code). | 262 of 265 real-roll frames were off (-43 to +11 RPD codes). Ported `scp::combine`; host runs the DLL instructions; unsupported choice values return `Err`. | `psi3_real`, `native.rs` |
 | Round-2 film base | `sba.rs`, `pakon-oem/src/sba.rs` | After SCP LUTs, round 2 starts from round 1's FOS film base (mapped through the LUTs when `modifyDmin` is true), not the caller's original `dmin`. Both host and port had the same bug. | Moved shifts by 1–2 codes on rolls where FOS adjusted `dmin`. | `psi3_real` (incl. `dmin-kept`) |
@@ -93,7 +94,7 @@ below).
 | CNA input picture | `PakonIMAu.dll` Premium path | Finished-picture order is NRA → SCP LUTs → shift (SBA + flesh) → FUGC → lens falloff → AutoTone. CNA receives FUGC (**red's curve on all 3 channels**) + lens falloff (read 1 px further out), **without NRA**. | Previously 40–44 RPD codes off on Premium CNA inputs. | `psi3_real`, `psi3_exports_match_the_real_dll` |
 | Skin exposure cutoff | `exposureLimit = -4.0` | DLL detects skin on frames below exposure level `-4.0` but suppresses its shift. | Prevented false skin shifts on severely underexposed frames. | `psi3_real` (`dark-skin`, `dark-skin2`) |
 | Blank frames & `ToneHelper` rounding | `FUN_101db890` (`AllOnTree1`), `FUN_101db020`, `FUN_10278df0`, `FUN_10278730` | Blank frames (`stddev < 1.0`) still walk `AllOnTree1`; with zero edge pixels, `0/0` NaN fails `<` checks so aggressiveness ends **high** (`stddev == 1.0` is high too). The 6 tree measures must round and sum in the DLL's exact 32-bit float order. | Old arithmetic differed on 89 of 144 frames; now bit-exact on all 6 measures across all 144 frames in `tree.txt`. | `psi3_real`, `contrast::tests` |
-| PFD pyramid & blur | `FUN_100aa3c0` | DLL resizes the level count on a dropped copy, so PFD always runs 8 levels regardless of image size. Blur uses integer `/16384` arithmetic and `B - R` chroma sign (affects rounding by ~1 code). Parity requires 53-bit x87 (`int(5 * 1.4)` differs at 64-bit). | 72/72 Premium frames bit-exact in 12-bit RPD. | `psi3_real`, `pakon-oem --lib pfd` |
+| PFD pyramid & blur | `FUN_100aa3c0` | DLL resizes the level count on a dropped copy, so PFD always runs 8 levels regardless of image size. Blur uses integer `/16384` arithmetic and `B - R` chroma sign (affects rounding by ~1 code). Parity requires 53-bit x87 (`int(5 * 1.4)` differs at 64-bit). | 184/184 PFD frames (+ 2 full-size 3062×2000 PFD exports) bit-exact in 12-bit RPD (264/264 Premium frames total including AST). | `psi3_real`, `pakon-oem --lib pfd` |
 | RPD → sRGB CMM | `PIColorAdjustPlanar` (`0x10013bc0`), `kodakcms.dll` | PSI 3 ships the exact same `kodakcms.dll` as PSI 2.4 (`SHA-1 00a7f62445eb193e26a8121450536874a8cc7cfd`) and combines 4 profiles (`rpd.pf → unity.pf → unity.pf → srgb.pf`) into one 31³ grid + 4096-entry curve. Replacing LittleCMS's 52³ table eliminated mean errors of 1–3 levels (up to ~42 levels on single saturated colours). | Embedded `psi3_cmm31.u16` + `psi3_cmm31_curve.u16` in `cmm.rs`. `eval_u8` is bit-exact (0 / 8,699,904 diffs on real frames, 0 / 843,648 on grid); `eval_f32` gives smooth 16-bit TIFFs (~0.26 u8 brighter in shadows). | `psi3_real`, `cmm::tests`, `psi3_production_path_uses_kodak_cmm` |
 | User sliders (8-bit) & saturation/tone | `0x10014910..0x10014937` | Brightness, contrast, and RGB offsets use truncating integer arithmetic (`rpd_user_i32`). Saturation/B&W tone keep Kodak's CMM via `cmm(p) + (adjusted_table(p) - base_table(p))` (0.24–0.69 MAE across the 5 saturation/tone captures, eliminating the colour-engine jump). **Intentional divergence:** DLL has a clipping-loop bug at `0x10014910..0x10014937` when contrast is non-zero and 1–2 channels have 0 net offset (stops advancing after first in-range value, leaving codes >4095 unclipped; with contrast `+100` from RPD `3975`, at the `+1000` end from `3248`; our real pictures reach `2809`). We keep clean `0..=4095` clamping. | 0 diffs on all 7 neutral/brightness/contrast/RGB slider captures in `tools/sliders`; 5 saturation/tone captures within test limits. | `psi3_sliders_match_the_real_dll`, `rpd_user_i32_matches_dll_integer_rules` |
 
@@ -112,8 +113,8 @@ below).
 | KCDFS thumbnails & `dmin` | `0x10001800` (`0x100018ae..0x100018d2`, calling `FUN_10001940` at `0x100018eb`), `G_MINDMIN` (`0x1030bef0`) | `createAlgData` expects portrait thumbnails (short edge = stride) and rotates them itself. Round 2 (`0x100018ae..0x100018d2`) maps the **caller's** `dmin` through the SCP LUTs (unlike PSI 3). Proved `PIBegin`'s `G_MINDMIN` only feeds a local stack `stats` struct in `FUN_10001940` that is never read again, so `[0, 0, 0]` is exact. | 0 diffs on SCP LUTs and frame shifts across two Windows DLL captures: 25-frame roll (19 queried frames) + 4-frame `1.look` strip. | `kcdfs_real`, `kcdfs_matches_the_real_dll_on_1_look`, `native.rs` |
 | KCDFS host stats buffer & heap reuse (`f3bc9ab`, `psi24-fixes`) | `createAlgData` (`pakon-oem/src/kcdfs.rs`, `emu.rs`) | `createAlgData` writes `0x70` bytes to a buffer originally allocated as `16` bytes, corrupting adjacent bump-heap memory so frames outside the roll's prepared slots (moved boxes) got wrong KCDFS shifts; bump heap was never rewound between batches, exhausting 256 MB around ~450 frames. | Allocated full `0x70` bytes (`f3bc9ab`, and `fb4eb0d` on `psi24-fixes`); `psi24-fixes` also zeroes every block tail and rewinds to `heap_mark` between stages/chunks (`3ae27d0`). Since `f3bc9ab` the app balances in Rust, so on native branches this affects the test host only. | `a_frame_balances_the_same_outside_the_roll`, `balance_roll_handles_large_roll_without_heap_exhaustion` |
 | Measure-inset EBP & colour-lock cache (`psi24-fixes`) | `pakon-roll` (`engine/psi24.rs`, `lib.rs`) | Full-res exports computed EBP decisions over the whole frame while previews used `measure_inset`; in-flight preview computations could repopulate caches after `set_colour_lock` cleared them. | Exports respect `measure_inset`; epoch counter rejects stale inserts; parallelized float noise filter. | `psi24_full_res_render_respects_measure_inset`, `cached_epoch_rejects_stale_insert_after_epoch_bump` |
-| Kodak 31³ CMM (`psi24-exact-cmm`) | `kodakcms.dll` (`0x10013950`, `0x1001a930`) | Replaced 2.5 MB of 65³ sampled tables (which straddled the `R = 0` gamut cliff by up to 26 levels) with Kodak's actual 31³ grid (`cmm31.u16`) + 4096-entry curve (`cmm31_curve.u16`, 187 KB total) and exact integer evaluator. | 0 diffs on `s0` (pre-EBP) across all 19 real frames with stage dumps; CMM pass sped up 58 ms → 17 ms. | `psi24_ref`, `film_frames_match_the_real_dll`, `psi24_tables` |
-| EBP exact rounding & edge quirks (`psi24-exact-cmm`) | `0x10175a56` (Gamma), `0x10170fed` (Noise Filter) | Four small differences in 8-bit EBP: (1) Gamma chroma uses rounded thirds and floors its product with gain (`0x10175a56`); (2) Noise Filter `nv` sums over all edge-replicated pixels, not only the interior; (3) DLL rounds with `+0.50000000001` (deciding exact halves like `127.5 → 128`); (4) Noise Filter last row reads the row above from column 0 (`0x10170fed`), and first column of the 5-tap blur weighs `12:3:1`. | All 29 captured real-DLL frames (roll 1, rolls A & B, and 6 low-noise frames exercising `m = 2` chroma smoothing) are bit-exact sample for sample. | `psi24_ref`, `ebp::tests` |
+| Kodak 31³ CMM (`psi24-exact-cmm`) | `kodakcms.dll` (`0x10013950`, `0x1001a930`) | Replaced 2.5 MB of 65³ sampled tables (which straddled the `R = 0` gamut cliff by up to 26 levels) with Kodak's actual 31³ grid (`cmm31.u16`) + 4096-entry curve (`cmm31_curve.u16`, 187 KB total) and exact integer evaluator. | 0 diffs on `s0` (pre-EBP) across all 19 real frames with stage dumps; CMM pass sped up 58 ms → 17 ms. | `psi24_ref`, `film_frames_match_the_real_dll`, `examples/psi24_tables.rs` |
+| EBP exact rounding & edge quirks (`psi24-exact-cmm`) | `0x10175a56` (Gamma), `0x10170fed` (Noise Filter) | Four small differences in 8-bit EBP: (1) Gamma chroma uses rounded thirds and floors its product with gain (`0x10175a56`); (2) Noise Filter `nv` sums over all edge-replicated pixels, not only the interior; (3) DLL rounds with `+0.50000000001` (deciding exact halves like `127.5 → 128`); (4) Noise Filter last row reads the row above from column 0 (`0x10170fed`), and first column of the 5-tap blur weighs `12:3:1`. | All 29 captured real-DLL frames (roll 1, rolls A & B, and 6 low-noise frames, 3 of them exercising `m = 2` chroma smoothing) are bit-exact sample for sample. | `psi24_ref`, `ebp::tests` |
 
 ### Digital ICE (`DMLDICELib.dll`)
 
@@ -141,16 +142,18 @@ rather than silently producing wrong output.
 | PSI 3 SBA | `1028B8D0` | Non-standard balance modes, alternate pcode opcodes, steep grey axes (`LAB_1028af6c`), unused globals | All 5 call sites pass mode `0`, `1`, or `2`; mode word at `imp+0x38a0` is only ever written `0`; globals `DAT_106bc7d8` / `DAT_106bc820` are never written; only `pcode-dls_1.7` ships (`pcode.rs` returns `Err` for unsupported opcodes/tables). Steep grey axis branch (`LAB_1028af6c`) was reachable and is now tested (`steep_axes_match_the_dll`). |
 | PSI 2.4 SBA | `102286c0` | `Preference` mode switch, alternate formats/tables | `TLB.dll` (`0x10034833..0x10034853`) passes `pref_flag = (setting +0x4ac == 1)` choosing `Preference` mode `5` or `0`, which `FUN_1022ad90` treats identically. Only `oem/psi24/KCDFS/` ships. |
 | Skin detection | `101c92c0` (PSI 3) | Advanced mode, 2D tables, darken-only, small analysis image, debug image dumps | In the sole shipped `flesh-srcType-metric-default-default.dpi`: `useAdvanced = 0`, `oneDTable = 1`, `darkenOnly = 0`, `useSmallAnalysisImage = 0`, `writeIntermediateImages = 0`. Exposure cutoff (`-4.0`) ported in `e1116a1`. |
-| SCP shift combiner | `FUN_10100260` (PSI 3) | Choice combinations other than `(1, 2)` | `SCPLut-scanner-prod-gen-default-default-default.dpi` selects `(1, 2)`; `scp::combine` returns `Err` on any other pair. |
+| SCP shift combiner | `FUN_10100260` (PSI 3) | Choice combinations other than `(1, 2)` | `SCPLut-scanner-prod-gen-default-default-default.dpi` selects `(1, 2)`; `ScpParams::read` returns `Err` on any other pair. |
 
 ## Host shadow-memory checker baseline
 
 The shadow-memory checker ran on `7776835` (`native.rs` and
-`dice_native.rs`, saved logs) and was rerun at `90723f5` (all non-extended
-`native.rs` tests — `psi3_balance`, `psi3_combine`, `psi3_fogged_ends`,
-`psi3_fogged_limits`, `psi3_far_frames`, `psi3_steep_axes`, `flesh`,
-`tone`, `psi24` — plus `pfd`, inspected in a temporary worktree without
-archived `pfd` logs). It has not yet been rerun on `native-complete`
+`dice_native.rs`, saved logs) and was rerun at `90723f5` (all 9
+non-extended `native.rs` tests — `balance_matches_the_dll`,
+`combined_shifts_match_the_dll`, `fogged_ends_match_the_dll`,
+`fogged_limits_match_the_dll`, `far_frames_match_the_dll`,
+`steep_axes_match_the_dll`, `flesh_matches_the_dll`,
+`auto_tone_matches_the_dll`, `kcdfs_matches_the_dll` — plus `pfd`,
+inspected in a temporary worktree without archived `pfd` logs). It has not yet been rerun on `native-complete`
 after `psi24-fixes` changed `emu.rs` (always zeroing every bump-heap
 block tail) and `kcdfs.rs` (rewinding the bump heap between stages and
 batches).
