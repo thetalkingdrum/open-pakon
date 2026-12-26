@@ -6,7 +6,9 @@ removal and output. The wire protocol and calibration sequence are in
 [PROTOCOL.md](PROTOCOL.md) and [REGISTERS.md](REGISTERS.md), the per-unit
 EEPROM data (NegMatrix, PosMatrix, offsets) in [EEPROM.md](EEPROM.md), the
 models in [SCANNER_FAMILY.md](SCANNER_FAMILY.md), the code layout in
-[TECHNICAL.md](TECHNICAL.md), and open work in [ROADMAP.md](ROADMAP.md).
+[TECHNICAL.md](TECHNICAL.md), the OEM verification and audit record in
+[OEM_VERIFICATION.md](OEM_VERIFICATION.md), and open work in
+[ROADMAP.md](ROADMAP.md).
 
 Markers: **[C]** confirmed (read from the OEM code or data, or measured on
 hardware); **[INF]** inferred. OEM addresses refer to `TLB.dll` 3.1.0.28
