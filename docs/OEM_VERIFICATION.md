@@ -142,6 +142,7 @@ scanner. The scans are not in the repo.
 | Stage | What was wrong | Before | After |
 |---|---|---|---|
 | Flat field | 20 "black" pixels instead of `CalibrateLEDs`' 6 (3 dual-tap; `0x10020dc0`) | our linear / TLX linear, R/G/B: 1.218 / 1.202 / 1.200; first 112 columns against the centre +4.8% | 1.007 / 1.009 / 1.015; −0.1% |
+| Density LUT | fraction not cut to u16 | 85.53% of 702,000,000 RPD samples exact, +0.143 codes on average | 99.99% exact, +0.00002 (every sample more than 1 off is on the ICE seam, x 1498–1502) |
 
 The linear ratios are the median over 35 frames that could be lined up
 between the two scans (correlation above 0.97).

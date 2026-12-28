@@ -348,13 +348,16 @@ and never called.
 ### Density LUT [C]
 
 ```
-LUT[i] = 3500 · log10(16383 / i),   i = 1 … 16383;   LUT[0] = 0x3FFF
+LUT[i] = floor(3500 · log10(16383 / i)),   i = 1 … 16383;   LUT[0] = 0x3FFF
 ```
 
 16384 entries, 3500 codes per density decade. It is the tonal flip of the
-negative. The OEM ships the same curve as `_ClientColNegLut.txt`, which fits
-this formula with zero error over all 16384 entries. `c41_lut` in
-`colour.rs` builds it in f64 and stores f32. The engine builds an identical
+negative. The table is u16, so the fraction is cut off: on the 17157 roll
+saved by TLX, the cut table gives 99.99% of 702 million RPD samples exactly,
+the uncut one 85.5% (0.14 codes too high on average). The OEM ships the same
+curve, with its decimals, as `_ClientColNegLut.txt`. `c41_lut` in `colour.rs`
+builds it in f64, cuts it, and stores the whole numbers as f32. The engine
+builds an identical
 second copy for positives (`FUN_1000dfc0(2)`, LUT `+0x44` vs `+0x40`), so the
 two differ only if client override files are present.
 
@@ -1784,7 +1787,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | Part | Result |
 |---|---|
 | decode, registration, flat field | bit-exact with Python's 20 black pixels; the pipeline now uses the OEM's 6 |
-| OEM colour (LUT, NegMatrix, adjustments, unsharp, `rpd.pf` table, grey) | bit-exact |
+| OEM colour (LUT before its fraction was cut, NegMatrix, adjustments, unsharp, `rpd.pf` table, grey) | bit-exact |
 | Dmin, roll balance | bit-exact |
 | slide (exact density, `ColRevLut1`, `romm.pf`, gaps, flare) | bit-exact |
 | framing, all formats, both polarities | exact |
