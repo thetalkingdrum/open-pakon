@@ -149,10 +149,29 @@ scanner. The scans are not in the repo.
 | Lo-res weights | 8 × 8 pixels averaged evenly instead of with `TLB.dll`'s weights (`0x10066160`), in the analysis image and the film base | as above: 648/930/1177; mean 1.85, median 1.10 | 645/929/1172; mean 1.32, median 0.70; the picture equals a sum with the DLL's own table on all 2,812,500 samples checked |
 
 The analysis-image row was measured without a film base, the film-base row
-with the first three fixes in. Differences of a few tenths in these means are
-within the noise (see "Film base, the rest"), so the last row's gain is not
-proof by itself; the DLL's table is. The linear ratios are the median over 35
+with the first three fixes in. These means were taken with the lo-res picture
+starting at the frame's first row; the next paragraph has the right start. The linear ratios are the median over 35
 frames that could be lined up between the two scans (correlation above 0.97).
+
+**The colour path gives TLX's pictures** (2026-12-29). TLX's lo-res blocks start
+one row before each exported frame. Done that way (that row is not in the
+export, so the frame's first row stands in for it), with the film base read
+from TLX's own strip (644/935/1171), our code turns TLX's linear raws into its
+TIFFs with 31,836 of 702,000,000 samples different (99.995% the same), all 39
+frames, mean difference 0.00005 levels, largest 28. The lo-res pictures come
+from the raws without ICE through `picture::lores_image`, the pixels from the
+raws with ICE. So density, noise reduction, balance, flesh tones, FUGC and
+profile are confirmed for this roll: colour negative, PSI 3 Standard, Base 16,
+falloff off. Other starts, mean over the 39 frames:
+
+| Rows from the frame's start | −4 | −2 | **−1** | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Mean difference, levels | 1.71 | 1.46 | **0.00** | 1.42 | 2.06 | 1.80 | 1.97 | 1.53 | 2.99 | 2.70 | 2.64 |
+
+The largest jumps are frames where the flesh correction switches on or off (2A,
+3A, 5A, 27A), but the balance also moves by 3–7 RPD without it. A new scan puts
+the blocks somewhere else on the film, so two scans of one roll should differ by
+about this much even in TLX [INF]. Why TLX's export starts a row late is not traced.
 
 **Against upstream `main`** (`jorshhh/open-pakon` at `a18e6f5`, which has none
 of the native ports or the fixes above). Difference from TLX's TIFFs in 8-bit
@@ -160,8 +179,8 @@ levels, falloff off on both sides, mean / median frame / worst frame:
 
 | Input | Upstream `main` | This branch |
 |---|---|---|
-| TLX's linear raws, frames 1A–36A | 7.92 / 7.49 / 25.78 | 1.21 / 0.66 / 10.05 |
-| TLX's linear raws, all 39 frames | 10.08 / 7.49 / 69.00 | 1.32 / 0.70 / 10.05 |
+| TLX's linear raws, frames 1A–36A (lo-res from the frame's first row) | 7.92 / 7.49 / 25.78 | 1.21 / 0.66 / 10.05 |
+| TLX's linear raws, all 39 frames (the same) | 10.08 / 7.49 / 69.00 | 1.32 / 0.70 / 10.05 |
 | Our own scan, 8 × 8 averages | 9.74 / 8.69 / 26.75 (34 frames) | 8.59 / 7.20 / 27.13 (35 frames) |
 
 `main` finds no film base on our scan of this roll, so it ran without one;
@@ -174,13 +193,6 @@ default falloff.
 
 **Not reproduced yet**
 
-- **Film base, the rest.** A film base fitted to the TIFFs (R/G/B
-  629/935/1168) looked better with evenly averaged thumbnails (mean 1.16), but
-  that is not evidence of a wrong film base. Moving the thumbnails by 0–7 rows,
-  which we can't tell from the exported frames, moves the mean between 1.1 and
-  2.7 with either base. The clear leader frame 0A reads 642/934/1167 at lo-res and
-  588/890/1128 per pixel, so neither gives 629. With `TLB.dll`'s weights TLX's
-  strip reads 644/935/1171, which does as well as the fit (1.42 against 1.41).
 - **Feed direction.** The balance depends on which end of the film went in
   first, because the lo-res picture always has the same direction relative
   to the strip. Our scan of this roll was fed from the other end than TLX's.
@@ -197,9 +209,15 @@ default falloff.
 - **What the 6.51 is** (also before the weights). The balance itself is sensitive: multiplying TLX's own
   thumbnails by our 0.6 / 1.0 / 1.6% (R/G/B) brighter roll moves it by 11 RPD
   on average. Leaving out the three leader frames moves it by 6.
-- **A small offset.** Our linear values are higher by about 7–20 / 8–21 / 28–40
-  (R/G/B, of 16383) at every level above 400, more like an added constant than a gain. It is
-  largest in blue; the smear term is largest in red, so that is not it.
+- **A small offset, not constant along the roll.** Our linear values against
+  TLX's (R/G/B, of 16383, before the smear): about +55..+67 / −18..−5 / +3..+18 on the clear film of XA, where
+  TLX's scan starts, +45 / −48 / −40 on 0A, +6 / −8 / 0 on 1A, +16 / +14 / +27 on
+  4A, and −12..+23 / +1..+37 / +12..+45 on the frames after that. On the leader TLX's
+  green and blue rise by about 65 and 90 from XA to 0A while ours stay within
+  30, so TLX's light was still settling. Lamps that only dim as they warm up
+  do not explain a rise followed by a drop. The smear is too small and largest in
+  red. The dark table's level differs from the DLL's
+  ([IMAGING.md](IMAGING.md)), but not by enough in blue.
 
 **Digital ICE's IR scale.** Our IR open gate is `0.9 × 65535` (58981), TLB's
 is 60000. Scaling our IR by 60000 / 58981.5 on 15 stretches of this roll (90
@@ -307,10 +325,11 @@ except the approximate saturation/tone delta. These gaps remain, both
 inside and outside the DLLs:
 
 1. **End-to-end against TLX is only partly closed.** The roll above settles
-   the flat-field scaling, the density LUT, the analysis image's size and
-   direction and weights, and how the film base is measured. Still open: where in the strip TLX's
-   lo-res rows start for each frame, a comparison with the film fed in the same direction, framing, the
-   dark table's level and IR light, and per-strip Ansel roll splitting.
+   the flat-field scaling and, for colour negative at Base 16 without falloff,
+   the whole colour path from linear raw to TIFF. Still open: a comparison with
+   the film fed in the same direction, the dark table's level and IR light, the
+   offset that changes along the roll, framing, and per-strip Ansel roll
+   splitting.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base
    F-135 E-6 slide roll rebuilt 9–21% in blown highlights; root cause is

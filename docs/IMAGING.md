@@ -688,8 +688,12 @@ Ours, input by input:
   `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
   forced at `0x10010e34`); it is the same buffer KCDFS gets.
   `TLB.dll` makes it line by line during the scan (`0x100246d0`), so before
-  ICE. Its blocks count from the strip's first line, ours from the frame's. The
-  balance depends on the direction, so a strip fed the other way round gets a somewhat different balance
+  ICE. Its blocks count from the strip's first line, ours from the frame's. In
+  TLX's own export of one roll every one of 39 frames starts one row into a
+  block, so its lo-res picture begins one row before the frame
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)); why is not traced. The balance
+  is sensitive to this: a start a few rows off moves the result by 1.4–3
+  levels on average. The balance depends on the direction, so a strip fed the other way round gets a somewhat different balance
   ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). `analysis_image` (192 × 128
   landscape) is what the retired Python pipeline used; only its reference
   tests still call it.
