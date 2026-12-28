@@ -411,9 +411,14 @@ This implementation uses 0.12 / 0.12 / 0.12 / 0.08 for slide instead of the
   `gain[c] = min(125 × 2³² / den, 0x3FFFF)` (IR: `0x7530000000`), a 16.16
   fixed-point gain that takes the open gate to 64000 (IR 60000);
 - smear = `65536 × (Bmask − Dmask) / (Bactive − Dactive)`, kept only within
-  1..699 (IMAGING.md has measured values; we do not apply it);
-- applied per line as `(raw − dark[c]) × gain[c] / 2¹⁸`, so the open gate
-  lands at 16000 in the 14-bit domain. Details in [IMAGING.md](IMAGING.md).
+  1..699; with an IR lane a ramp from that at the first column to 0 at the last;
+- applied per line as `(raw − dark[c] − smear[c] × level of the line before) ×
+  gain[c] / 2¹⁸`, so the open gate lands at 16000 in the 14-bit domain. Details
+  in [IMAGING.md](IMAGING.md).
+
+With an IR lane the dark table is then recorded again with only the IR LED on,
+at its calibrated current and duty, and each channel shifted so that its lowest
+column reads 300 (`FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`). We do neither.
 
 **Cleaning check** (`FN_bCalibrateAfter` `0x1001dd80`, when enabled): on the
 open-gate table, skip 20 columns at each edge, slide a window and flag

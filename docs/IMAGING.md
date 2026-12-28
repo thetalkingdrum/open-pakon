@@ -159,9 +159,15 @@ gain[c] = min(125 · 2³² / den[c], 0x3FFFF)          16.16 fixed point
 passes. The open gate thus normalises to 64000 per column (IR: numerator
 `0x7530000000`, 60000). Per line (`FUN_100246d0`, MMX):
 `out = (raw − dark[c] − smear) · gain[c] / 2¹⁸`, which puts the open gate at
-16000 in the 14-bit domain. The smear term is `65536 · (Bmask − Dmask) /
-(Bactive − Dactive)`, kept only when it falls in 1..699, times a running line
-level; it is a column-uniform offset. The `125 · 2³²` constant is also what
+16000 in the 14-bit domain. The smear coefficient is `65536 · (Bmask − Dmask) /
+(Bactive − Dactive)` per channel, cut to a whole number and kept only when it
+falls in 1..699. With an IR lane it becomes a ramp across the line,
+`smear[c] = s − trunc(c · s / (width − 1))`: all of it at the first column, 0 at
+the last (PSI 3 `0x1001fa6e`–`0x1001fb65`, applied at `0x10024bfb`–`0x10024c2b`;
+PSI 2.4 the same, `0x1001f38e` and `0x100248eb`). Without one it is the same in
+every column (`0x10025458` onwards). What comes off is `smear[c] · level / 65536`,
+where `level` is the mean of the line before after its own correction, times 4
+(64000 for open gate), and 0 before the first line. The `125 · 2³²` constant is also what
 an independent clean-room F-135 driver uses. Anything brighter than 16383 is
 cut to 16383 (saturating add and subtract of `0xC000`, `0x10073460`).
 
@@ -177,14 +183,26 @@ check, for 16383, which its input never reaches (see Scene `dmin` below).
 
 ```
 gain[c] = min(64000 / ((bright[c] − dark[c]) − drift), 0x3FFFF / 65536) × slide_scale[c]
-out     = clip(300 + (raw − dark[c]) × gain[c], 0, 65535), rounded
+out     = clip(300 + (raw − dark[c] − (smear[c] × level >> 16)) × gain[c], 0, 65535), rounded
 drift   = mean(bright[0:black_px]) − mean(dark[0:black_px])
 ```
 
 The open gate lands at 64300; `(v − 300) / 4` then gives the OEM's 16000.
-The smear term is left out. With the 20-pixel window we used before it came
-out as 0 on serial 3054; with the OEM's 6 it is not 0 on the units we have
-tables for (R/G/B 87/19/7 on F-135+ 17157, 71/19/6 on F-135 2233).
+The smear is the DLL's (since 2026-12-29), worked out from the tables, not
+read from the sidecar's `smear`, which is 0 in files written with the 20-pixel
+window we used before. It is small: R/G/B 86/18/6 on F-135+ 17157, about
+71/19/6 on F-135 2233. On a 17157 roll it takes off 4.9 / 1.0 / 0.2 of 16383 at
+the first columns, 2.1 / 0.3 / 0.0 in the middle and nothing at the last. On a
+slide it is divided by `slide_scale`, as the level it is a share of is that
+much lower [INF]. The live preview during a scan leaves it out.
+
+Not the DLL's yet: **the dark table's level.** With an IR lane `TLB.dll` records
+the dark table with the IR LED at its calibrated current and duty and then
+shifts each channel so that its lowest column reads 300
+(`FN_bCalibrateFixedPatternIrLag`, PSI 3 `0x1001fb80`, PSI 2.4 `0x1001f4a0`). We
+record it with the IR LED at current 1 and half duty, and do not shift. On
+the 17157 roll the shift would move our levels by about +1 / +7 / 0 (R/G/B, of
+16383). What the weaker IR light does is not measured.
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
@@ -670,8 +688,12 @@ Ours, input by input:
   `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
   forced at `0x10010e34`); it is the same buffer KCDFS gets.
   `TLB.dll` makes it line by line during the scan (`0x100246d0`), so before
-  ICE. Its blocks count from the strip's first line, ours from the frame's. The
-  balance depends on the direction, so a strip fed the other way round gets a somewhat different balance
+  ICE. Its blocks count from the strip's first line, ours from the frame's. In
+  TLX's own export of one roll every one of 39 frames starts one row into a
+  block, so its lo-res picture begins one row before the frame
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)); why is not traced. The balance
+  is sensitive to this: a start a few rows off moves the result by 1.4–3
+  levels on average. The balance depends on the direction, so a strip fed the other way round gets a somewhat different balance
   ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). `analysis_image` (192 × 128
   landscape) is what the retired Python pipeline used; only its reference
   tests still call it.

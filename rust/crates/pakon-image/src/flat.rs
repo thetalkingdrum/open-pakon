@@ -5,7 +5,8 @@
 //! The OEM corrects every scan line per column: `(raw - dark[c]) * gain[c]`,
 //! `gain[c] = 64000 / ((bright[c] - dark[c]) - black drift)`, so every column
 //! reads 64000 through the empty gate. Applied in the raw 16-bit domain,
-//! keeping the ~300 black.
+//! keeping the ~300 black. Before the gain it takes off the smear, a share of
+//! the line before it.
 
 use std::path::{Path, PathBuf};
 
@@ -82,11 +83,28 @@ pub fn flat_row_layout(raw: &Path) -> Option<(usize, bool)> {
     Some((f.row_samples?, f.ir_lane.unwrap_or(true)))
 }
 
-/// Per scan column: dark level and gain, `(width, 3)` f32 each.
+/// Per scan column: dark level, gain and smear, `(width, 3)` each.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flat {
     pub dark: Array2<f32>,
     pub gain: Array2<f32>,
+    /// The share of the previous line's mean level to take off, 0.16 fixed point.
+    pub smear: Array2<u16>,
+}
+
+/// `TLB.dll`'s smear table for one channel: `s` at the first column, falling
+/// evenly to 0 at the last when the scan has an IR lane (PSI 3 `0x1001fa6e`,
+/// PSI 2.4 `0x1001f38e`), `s` in every column without one.
+fn smear_table(s: u16, width: usize, ir_lane: bool) -> Vec<u16> {
+    let step = if ir_lane && width > 1 { s as f64 / (width - 1) as f64 } else { 0.0 };
+    (0..width).map(|x| s - (x as f64 * step) as u16).collect()
+}
+
+/// The smear coefficient (0.16 fixed point): how much the black pixels rise
+/// with the light on, as a share of the light. `TLB.dll` drops 700 and up.
+fn smear(drift: f64, light: f64) -> u16 {
+    let v = 65536.0 * drift / light;
+    if (1.0..700.0).contains(&v) { v as u16 } else { 0 }
 }
 
 /// Mean of a short f64 slice (calibration tables).
@@ -127,6 +145,7 @@ pub fn flat_field(ff: &FlatJson, width: usize, nb: usize) -> Result<Flat, String
     }
     let mut dark = Array2::<f32>::zeros((width, 3));
     let mut gain = Array2::<f32>::zeros((width, 3));
+    let mut smears = Array2::<u16>::zeros((width, 3));
     for c in 0..3 {
         let (d, b) = (&ff.dark[c], &ff.bright[c]);
         let drift = mean(&b[..nb]) - mean(&d[..nb]);
@@ -138,22 +157,52 @@ pub fn flat_field(ff: &FlatJson, width: usize, nb: usize) -> Result<Flat, String
             dark[(x, c)] = d[i] as f32;
             gain[(x, c)] = g as f32;
         }
+        let table = smear_table(smear(drift, mean(&b[px0..]) - mean(&d[px0..])), width, ff.ir_lane.unwrap_or(true));
+        // the level it is a share of comes out `scale` times lower on a slide
+        smears.column_mut(c).iter_mut().zip(table).for_each(|(o, v)| *o = (v as f64 / scale[c]) as u16);
     }
-    Ok(Flat { dark, gain })
+    Ok(Flat { dark, gain, smear: smears })
 }
 
-/// In place on (rows, width, 3): `black + (raw - dark) * gain`, clipped to
-/// 0..65535, rounded (the same f32 steps as numpy).
-pub fn apply_flat_field(rgb: &mut Array3<u16>, flat: &Flat) {
-    rgb.axis_iter_mut(Axis(0)).into_par_iter().for_each(|mut row| {
-        for ((px, c), v) in row.indexed_iter_mut() {
-            let mut x = *v as f32;
-            x -= flat.dark[(px, c)];
-            x *= flat.gain[(px, c)];
-            x += RAW_BLACK;
-            x = x.clamp(0.0, 65535.0);
-            *v = (x + 0.5) as u16;
+/// One line in place: `black + (raw - dark - smear) * gain`, clipped to
+/// 0..65535, rounded (the same f32 steps as numpy). `level` is the mean of the
+/// line before per channel, 64000 for the open gate; returns this line's.
+fn correct_line(line: &mut [u16], flat: &Flat, level: [u32; 3]) -> [u32; 3] {
+    let (dark, gain) = (flat.dark.as_slice().expect("standard layout"), flat.gain.as_slice().expect("standard layout"));
+    let smear = flat.smear.as_slice().expect("standard layout");
+    let mut sum = [0u64; 3];
+    for (((v, d), g), s) in line.chunks_exact_mut(3).zip(dark.chunks_exact(3)).zip(gain.chunks_exact(3)).zip(smear.chunks_exact(3)) {
+        for c in 0..3 {
+            let x = (v[c] as f32 - d[c] - ((level[c] * s[c] as u32) >> 16) as f32) * g[c] + RAW_BLACK;
+            v[c] = (x.clamp(0.0, 65535.0) + 0.5) as u16;
+            sum[c] += (v[c] as u64).saturating_sub(RAW_BLACK as u64);
         }
+    }
+    sum.map(|t| (t / (line.len() / 3) as u64) as u32)
+}
+
+/// In place on (rows, width, 3). Each line needs the level of the one before,
+/// from 0 at the start of the scan. The smear is at most 1% of that level, so
+/// what a block of lines starts from is settled within [`LEAD_IN`] lines and
+/// the blocks can run side by side.
+pub fn apply_flat_field(rgb: &mut Array3<u16>, flat: &Flat) {
+    const BLOCK: usize = 512;
+    const LEAD_IN: usize = 8;
+    let row = rgb.len_of(Axis(1)) * 3;
+    if row == 0 {
+        return;
+    }
+    let px = rgb.as_slice_mut().expect("standard layout");
+    let starts: Vec<[u32; 3]> = (0..px.len().div_ceil(row * BLOCK))
+        .into_par_iter()
+        .map(|b| {
+            let end = b * BLOCK;
+            let mut lead = px[end.saturating_sub(LEAD_IN) * row..end * row].to_vec();
+            lead.chunks_exact_mut(row).fold([0; 3], |level, line| correct_line(line, flat, level))
+        })
+        .collect();
+    px.par_chunks_mut(row * BLOCK).zip(starts).for_each(|(block, start)| {
+        block.chunks_exact_mut(row).fold(start, |level, line| correct_line(line, flat, level));
     });
 }
 
@@ -182,6 +231,62 @@ mod tests {
         }
         // over 20 pixels it takes in the ramp
         assert!(flat_field(&line(2000, 62, 20), 2000, 20).unwrap().gain[(1000, 0)] > 1.2);
+    }
+
+    #[test]
+    fn the_smear_is_the_dlls_ramp() {
+        // F-135+ 17157, red: 87 at the first column, 0 at the last
+        let t = smear_table(87, 2000, true);
+        assert_eq!((t[0], t[1], t[22], t[23], t[1000], t[1998]), (87, 87, 87, 86, 44, 1));
+        assert!(t[1999] <= 1 && t.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(smear_table(87, 2000, false), vec![87; 2000], "one value without an IR lane");
+        assert_eq!(smear_table(0, 1000, true), vec![0; 1000]);
+        // drift 79 on 60000: 86.29; none below 1 or from 700 up
+        assert_eq!(smear(79.0, 60000.0), 86);
+        assert_eq!((smear(0.5, 60000.0), smear(-9.0, 60000.0), smear(640.0, 60000.0), smear(641.0, 60000.0)), (0, 0, 699, 0));
+    }
+
+    #[test]
+    fn the_smear_comes_from_the_tables() {
+        // drift 78 on a mean light a little under 60300 - 310
+        let mut ff = line(2000, 62, 20);
+        let c41 = load_flat_field(&ff, 2000).unwrap();
+        assert_eq!((c41.smear[(0, 0)], c41.smear[(1000, 0)], c41.smear[(1998, 0)]), (85, 43, 1));
+        ff.ir_lane = Some(false);
+        assert!(load_flat_field(&ff, 2000).unwrap().smear.iter().all(|&s| s == 85));
+        // a slide scanned at twice the calibration's light: half the gain, twice the share
+        (ff.film, ff.duties, ff.scan_duties) = (Some("slide".into()), Some(vec![100.0; 3]), Some(vec![200.0; 3]));
+        let slide = load_flat_field(&ff, 2000).unwrap();
+        assert_eq!((slide.gain[(9, 1)], slide.smear[(9, 1)]), (c41.gain[(9, 1)] / 2.0, 170));
+    }
+
+    #[test]
+    fn the_smear_follows_the_line_before() {
+        let flat = Flat { dark: Array2::from_elem((4, 3), 300.0), gain: Array2::ones((4, 3)), smear: Array2::from_shape_fn((4, 3), |(x, _)| [600, 400, 200, 0][x]) };
+        let mut rgb = Array3::from_shape_fn((3, 4, 3), |(y, _, _)| [50300u16, 300, 20300][y]);
+        apply_flat_field(&mut rgb, &flat);
+        let row = |y: usize| (0..4).map(|x| rgb[(y, x, 0)]).collect::<Vec<_>>();
+        // nothing before the first line; 50000 * 600 >> 16 = 457 after it; the black line leaves 0
+        assert_eq!(row(0), [50300; 4]);
+        assert_eq!(row(1), [0, 0, 148, 300]);
+        assert_eq!(row(2), [20300; 4]);
+    }
+
+    #[test]
+    fn blocks_of_lines_give_what_one_line_after_another_gives() {
+        let (h, w) = (1700, 40);
+        let flat = Flat {
+            dark: Array2::from_elem((w, 3), 310.5),
+            gain: Array2::from_shape_fn((w, 3), |(x, c)| 1.0 + (x + c) as f32 * 0.01),
+            smear: Array2::from_shape_fn((w, 3), |(x, _)| 699 - (x * 699 / (w - 1)) as u16),
+        };
+        // levels that jump from line to line, the hardest case for a block's start
+        let raw = Array3::from_shape_fn((h, w, 3), |(y, x, c)| ((y * 7919 + x * 104729 + c * 31) % 45000 + if y % 3 == 0 { 0 } else { 12000 }) as u16);
+        let mut want = raw.clone();
+        want.as_slice_mut().unwrap().chunks_exact_mut(w * 3).fold([0; 3], |l, line| correct_line(line, &flat, l));
+        let mut got = raw;
+        apply_flat_field(&mut got, &flat);
+        assert_eq!(got, want);
     }
 
     #[test]
