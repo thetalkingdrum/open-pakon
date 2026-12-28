@@ -677,12 +677,14 @@ split between strips at the `0x91` resend.
 
 The scanner sends no end-of-roll signal [C]. The OEM decides on the host:
 
-- The mean of each flat-fielded line (green [INF]) is compared with the
-  calibrated `DetectFilm_G` and `DetectWhite_G` (loaded at `0x1002f9c4`).
-  How calibration works these two out was not found.
+- The mean of each flat-fielded line (green [INF]; 16-bit, open gate 64000) is
+  compared with `DetectFilm_G` and `DetectWhite_G` (loaded at `0x1002f9c4`).
+  They are fixed defaults, not calibrated: 54000 and 61000 in four of the six
+  light settings, 61500 and 63500 in the other two (`0x100103a2`; which
+  setting is which was not traced). Saved settings can replace them.
 - The first 3 lines are averaged, if they are above `DetectFilm`. White
   becomes that average − 100, and the film threshold moves by the same
-  amount, so the gap between them stays as calibrated (`0x100303e3`).
+  amount, so the gap between them stays the same (`0x100303e3`).
 - Film starts when the level drops below the film threshold (`0x10030447`).
   Lines are stored in the strip buffer only from there on (`0x1003033c`,
   `0x10030617`), so the open gate before the film is never stored.

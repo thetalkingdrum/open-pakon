@@ -103,12 +103,12 @@ const BARE_LIGHT: u32 = 300 + 64000 * 8 / 10;
 
 /// A strip's film base as TLB.dll measures it (`FN_bFindTmax`, `0x10005ae0`), raw 16-bit (R, G, B). On the
 /// lo-res picture ([`LORES_COLS`]), over the central 3/4 of the width and six frame `pitch`es from half an
-/// inch into the film, pictures and all: per channel the level that more than 0.1 % of the pixels reach. A
+/// inch into the film, or to half an inch before its end on a shorter strip, pictures and all: per channel the level that more than 0.1 % of the pixels reach. A
 /// channel at the top of the scale is 0, which stands for no base. None for a strip the OEM finds too short
 /// (a pitch, an inch and 16 lo-res rows).
 ///
-/// `strip` is the strip's rows and may have the open gate at either end: the film starts at the first row that is
-/// not bare light, and the rows within a millimetre of bare light are left out.
+/// `strip` is the strip's rows and may have the open gate at either end: the film runs from the first to the last
+/// row that is not bare light, and the rows within a millimetre of bare light are left out.
 pub fn strip_film_base(strip: ArrayView3<u16>, pitch: usize) -> Option<[f64; 3]> {
     let (rows, width, _) = strip.dim();
     let n = (width / LORES_COLS).max(1);
@@ -128,11 +128,12 @@ pub fn strip_film_base(strip: ArrayView3<u16>, pitch: usize) -> Option<[f64; 3]>
     let bare = |row: &[[u16; 3]]| (0..3).all(|c| row.iter().map(|p| p[c] as u32).sum::<u32>() / row.len().max(1) as u32 > (BARE_LIGHT - 300) >> 2);
 
     let film = (0..height).find(|&y| !bare(&row(y)))?;
-    if height - film < pitch + inch + 16 {
+    let film_end = (film..height).rfind(|&y| !bare(&row(y)))? + 1;
+    if film_end - film < pitch + inch + 16 {
         return None;
     }
     let start = film + inch / 2;
-    let end = (start + 6 * pitch).min(height);
+    let end = start + (6 * pitch).min(film_end - film - inch);
     let mm = (inch as f64 / 25.4).ceil() as usize;
     let lores: Vec<_> = (start..(end + mm).min(height)).into_par_iter().map(row).collect();
     let light: Vec<bool> = lores.iter().map(|r| bare(r)).collect();
@@ -369,7 +370,7 @@ mod tests {
 
     #[test]
     fn film_base_is_never_the_open_gate() {
-        // the window runs on past the film's end, into the gate
+        // six pitches would run on past the film's end, into the gate
         assert_eq!(strip_film_base(strip(6000, 4300, |_| None).view(), 1603), Some([4300.0, 4700.0, 5100.0]));
         // light all through, and film shorter than a pitch, an inch and 16 rows (400 + 267 + 16 at lo-res)
         assert_eq!(strip_film_base(Array3::from_elem((8000, 1000, 3), 64300).view(), 1603), None);
@@ -379,6 +380,15 @@ mod tests {
         let mut hot = strip(6000, 4300, |_| None);
         hot.slice_mut(s![40..6040, .., 0]).fill(65535);
         assert_eq!(strip_film_base(hot.view(), 1603), Some([300.0, 4700.0, 5100.0]));
+    }
+
+    #[test]
+    fn film_base_leaves_half_an_inch_at_both_ends_of_a_short_strip() {
+        // half an inch is 133 lo-res rows of 4: the window is 532..6000 - 536
+        let at = |from: usize| strip_film_base(strip(6000, 4300, |y| (from..from + 40).contains(&y).then_some(20300)).view(), 1603);
+        let (film, light) = (Some([4300.0, 4700.0, 5100.0]), Some([20300.0, 20700.0, 21100.0]));
+        assert_eq!((at(492), at(532)), (film, light), "the start");
+        assert_eq!((at(5424), at(5464)), (light, film), "the end");
     }
 
     /// It is what KCDFS gets too (PSI 2.4 turns our upright thumbnail a quarter back itself), by TLB.dll's

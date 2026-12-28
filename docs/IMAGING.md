@@ -642,9 +642,10 @@ Ours, input by input:
   The OEM measures it with `FN_bFindTmax` (`0x10005ae0`, colour negative and
   B&W only), once per strip after framing (`0x1002abc4`), on the strip's
   lo-res picture (250 columns): from half an inch into the strip (it works
-  out one inch, `25400 · columns / 23700`, and halves it when it looks the
-  row up), over six frame pitches (3206 lines each at Base 16), pictures and
-  gaps included, central ¾ of the width. Per channel a 16384-bin histogram;
+  out one inch, `25400 · columns / 23700`, and leaves out half of it at each
+  end), over six frame pitches (3206 lines each at Base 16) or up to half an
+  inch before the strip's end, pictures and gaps included, central ¾ of the
+  width. Per channel a 16384-bin histogram;
   Tmax = the level the brightest 0.1% of samples exceed, 0 when that is the
   top of the scale; then through the LUT and NegMatrix. A strip shorter than
   a pitch, an inch and 16 lo-res rows is not measured. `strip_film_base` does
@@ -1868,8 +1869,7 @@ export worker rule".
 - **F-135+ trilinear leads**: measured leads were implausible on the Plus
   captures; whether its firmware already line-aligns.
 - **Line-start IR dark tail**: cause unknown (a dark scan would tell).
-- **`FN_bFindTmax` window**: why the start row is halved.
-- **Film detection**: how calibration works out `DetectFilm_G` and
+- **Film detection**: which light setting has which `DetectFilm_G` and
   `DetectWhite_G`.
 
 ## Provenance
