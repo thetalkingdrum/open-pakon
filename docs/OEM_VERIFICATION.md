@@ -146,9 +146,12 @@ scanner. The scans are not in the repo.
 | Density LUT | fraction not cut to u16 | 85.53% of 702,000,000 RPD samples exact, +0.143 codes on average | 99.99% exact, +0.00002 (every sample more than 1 off is on the ICE seam, x 1498–1502) |
 | Analysis image | 192 × 128 landscape instead of the 250 × 375 portrait lo-res picture | TLX's own linear raws through our colour path against its TIFFs: mean 6.70 levels, median frame 4.90 | mean 2.75, median 1.71 |
 | Film base | measured on the clear leader instead of over six frame pitches of the lo-res picture (`FN_bFindTmax`, `0x10005ae0`) | 589/895/1132; TLX's linear raws through our colour path: mean 2.93 levels, median frame 2.45 | 648/930/1177; mean 1.85, median 1.10 |
+| Lo-res weights | 8 × 8 pixels averaged evenly instead of with `TLB.dll`'s weights (`0x10066160`), in the analysis image and the film base | as above: 648/930/1177; mean 1.85, median 1.10 | 645/929/1172; mean 1.32, median 0.70; the picture equals a sum with the DLL's own table on all 2,812,500 samples checked |
 
 The analysis-image row was measured without a film base, the film-base row
-with the first three fixes in. The linear ratios are the median over 35
+with the first three fixes in. Differences of a few tenths in these means are
+within the noise (see "Film base, the rest"), so the last row's gain is not
+proof by itself; the DLL's table is. The linear ratios are the median over 35
 frames that could be lined up between the two scans (correlation above 0.97).
 
 **Against upstream `main`** (`jorshhh/open-pakon` at `a18e6f5`, which has none
@@ -157,9 +160,9 @@ levels, falloff off on both sides, mean / median frame / worst frame:
 
 | Input | Upstream `main` | This branch |
 |---|---|---|
-| TLX's linear raws, frames 1A–36A | 7.92 / 7.49 / 25.78 | 1.77 / 1.10 / 10.66 |
-| TLX's linear raws, all 39 frames | 10.08 / 7.49 / 69.00 | 1.85 / 1.10 / 10.66 |
-| Our own scan, 8 × 8 averages | 9.74 / 8.69 / 26.75 (34 frames) | 8.77 / 7.41 / 28.26 (35 frames) |
+| TLX's linear raws, frames 1A–36A | 7.92 / 7.49 / 25.78 | 1.21 / 0.66 / 10.05 |
+| TLX's linear raws, all 39 frames | 10.08 / 7.49 / 69.00 | 1.32 / 0.70 / 10.05 |
+| Our own scan, 8 × 8 averages | 9.74 / 8.69 / 26.75 (34 frames) | 8.63 / 7.41 / 27.75 (35 frames) |
 
 `main` finds no film base on our scan of this roll, so it ran without one;
 given 589/895/1132 by hand, frames 1A–36A come to 7.75 / 6.98 / 18.10. Its
@@ -172,17 +175,31 @@ default falloff.
 **Not reproduced yet**
 
 - **Film base, the rest.** A film base fitted to the TIFFs (R/G/B
-  629/935/1168) gives a mean of 1.16 and a median of 0.52. Our scan was fed
-  from the other end than TLX's; measured from TLX's end it gives
-  643/940/1179 (mean 1.57, median 1.05). Whether what is left is the film
-  base, or the fit making up for something else, is open.
+  629/935/1168) looked better with evenly averaged thumbnails (mean 1.16), but
+  that is not evidence of a wrong film base. Moving the thumbnails by 0–7 rows,
+  which we can't tell from the exported frames, moves the mean between 1.1 and
+  2.7 with either base. The clear leader frame 0A reads 642/934/1167 at lo-res and
+  588/890/1128 per pixel, so neither gives 629. With `TLB.dll`'s weights TLX's
+  strip reads 644/935/1171, which does as well as the fit (1.42 against 1.41).
 - **Feed direction.** The balance depends on which end of the film went in
   first, because the lo-res picture always has the same direction relative
   to the strip. Our scan of this roll was fed from the other end than TLX's.
   Our scan against TLX's TIFFs (35 frames, 8 × 8 averages): 8.40 before the
-  fixes and 8.77 after all four. With our thumbnails turned to TLX's direction
-  it is 6.51, and with TLX's own thumbnails 4.83. So the full
+  fixes, 8.77 after the first four and 8.63 with the lo-res weights. With our
+  thumbnails turned to TLX's direction it went from 6.51 to 5.66 with the
+  weights, and with TLX's own thumbnails from 4.83 to 5.18. So the full
   scan-to-picture result is not confirmed: that takes a scan fed in the same direction.
+- **What the 4.83 is** (measured before the lo-res weights). On frames 1A–36A (all 36, so 5.21 here), with TLX's own
+  thumbnails: 5.21 as compared before, 3.48 once our pictures are aligned to
+  TLX's (shift and up to 0.6% stretch), and 2.24 for TLX's own pixels in the same
+  test. The average colour of a frame is off by 2.03, against 1.71 for TLX's own
+  pixels. So most of it was alignment, not colour.
+- **What the 6.51 is** (also before the weights). The balance itself is sensitive: multiplying TLX's own
+  thumbnails by our 0.6 / 1.0 / 1.6% (R/G/B) brighter roll moves it by 11 RPD
+  on average. Leaving out the three leader frames moves it by 6.
+- **A small offset.** Our linear values are higher by about 7–20 / 8–21 / 28–40
+  (R/G/B, of 16383) at every level above 400, more like an added constant than a gain. It is
+  largest in blue; the smear term is largest in red, so that is not it.
 
 **Digital ICE's IR scale.** Our IR open gate is `0.9 × 65535` (58981), TLB's
 is 60000. Scaling our IR by 60000 / 58981.5 on 15 stretches of this roll (90
@@ -291,8 +308,8 @@ inside and outside the DLLs:
 
 1. **End-to-end against TLX is only partly closed.** The roll above settles
    the flat-field scaling, the density LUT, the analysis image's size and
-   direction, and where the film base is measured. Still open: the last of the film base (up to
-   19 RPD), a comparison with the film fed in the same direction, framing, per-strip
+   direction and weights, and how the film base is measured. Still open: where in the strip TLX's
+   lo-res rows start for each frame, a comparison with the film fed in the same direction, framing, per-strip
    Ansel roll splitting, and the smear term, which we leave out.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base

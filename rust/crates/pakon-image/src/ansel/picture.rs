@@ -101,11 +101,40 @@ const SCAN_WIDTH_UM: usize = 23700;
 /// gate's 64000. (Clear C-41 film passes a third of the light.)
 const BARE_LIGHT: u32 = 300 + 64000 * 8 / 10;
 
+/// The weights of the `n x n` pixels TLB.dll sums into one lo-res pixel, in 1/65536: its tables for a line of
+/// 2000 (`0x10066160`), 1500 (`0x10066260`) and 1000 pixels (`0x10066120`), the middle ones heaviest. They are
+/// the same in PSI 2.4's. Even for any other `n`, which no scan has.
+fn lores_weights(n: usize) -> Vec<u32> {
+    // the top left quarter; the rest mirrors it
+    let quarter: &[u32] = match n {
+        8 => &[496, 571, 645, 695, 571, 695, 843, 964, 645, 843, 1159, 1555, 695, 964, 1555, 3478],
+        6 => &[945, 1146, 1310, 1146, 1575, 2113, 1310, 2113, 4725],
+        4 => &[2451, 3289, 3289, 7354],
+        _ => return vec![65536 / (n * n) as u32; n * n],
+    };
+    let near = |v: usize| v.min(n - 1 - v);
+    (0..n * n).map(|i| quarter[near(i / n) * (n / 2) + near(i % n)]).collect()
+}
+
+/// One row of TLB.dll's lo-res picture from its `n` scan lines (`0x100246d0`): the weighted sum of each block of
+/// the OEM's 14-bit samples (black taken off), cut to a whole number.
+fn lores_row(lines: ArrayView3<u16>, weights: &[u32]) -> Vec<[u16; 3]> {
+    let n = lines.len_of(Axis(0));
+    let mut sums = vec![[0u32; 3]; lines.len_of(Axis(1)) / n];
+    for (line, w) in lines.outer_iter().zip(weights.chunks_exact(n)) {
+        for (x, px) in line.outer_iter().enumerate() {
+            let acc = &mut sums[x / n];
+            (0..3).for_each(|c| acc[c] += w[x % n] * (px[c].saturating_sub(300) >> 2) as u32);
+        }
+    }
+    sums.iter().map(|s| s.map(|v| (v >> 16) as u16)).collect()
+}
+
 /// A strip's film base as TLB.dll measures it (`FN_bFindTmax`, `0x10005ae0`), raw 16-bit (R, G, B). On the
 /// lo-res picture ([`LORES_COLS`]), over the central 3/4 of the width and six frame `pitch`es from half an
-/// inch into the film, or to half an inch before its end on a shorter strip, pictures and all: per channel the level that more than 0.1 % of the pixels reach. A
-/// channel at the top of the scale is 0, which stands for no base. None for a strip the OEM finds too short
-/// (a pitch, an inch and 16 lo-res rows).
+/// inch into the film, or to half an inch before its end on a shorter strip, pictures and all: per channel the
+/// level that more than 0.1 % of the pixels reach. A channel at the top of the scale is 0, which stands for no
+/// base. None for a strip the OEM finds too short (a pitch, an inch and 16 lo-res rows).
 ///
 /// `strip` is the strip's rows and may have the open gate at either end: the film runs from the first to the last
 /// row that is not bare light, and the rows within a millimetre of bare light are left out.
@@ -114,16 +143,10 @@ pub fn strip_film_base(strip: ArrayView3<u16>, pitch: usize) -> Option<[f64; 3]>
     let n = (width / LORES_COLS).max(1);
     let (cols, height, pitch) = (width / n, rows / n, pitch / n);
     let inch = 25400 * cols / SCAN_WIDTH_UM;
+    let weights = lores_weights(n);
     let row = |y: usize| -> Vec<[u16; 3]> {
-        let mut sums = vec![[0u32; 3]; cols];
-        for line in strip.slice(s![y * n..(y + 1) * n, ..cols * n, ..]).outer_iter() {
-            for (x, px) in line.outer_iter().enumerate() {
-                (0..3).for_each(|c| sums[x / n][c] += px[c] as u32);
-            }
-        }
-        let area = (n * n) as u32;
-        // the OEM's 14 bits
-        sums[cols / 8..cols / 8 + cols * 6 / 8].iter().map(|s| s.map(|v| ((v / area).saturating_sub(300) >> 2) as u16)).collect()
+        let row = lores_row(strip.slice(s![y * n..(y + 1) * n, ..cols * n, ..]), &weights);
+        row[cols / 8..cols / 8 + cols * 6 / 8].to_vec()
     };
     let bare = |row: &[[u16; 3]]| (0..3).all(|c| row.iter().map(|p| p[c] as u32).sum::<u32>() / row.len().max(1) as u32 > (BARE_LIGHT - 300) >> 2);
 
@@ -157,8 +180,10 @@ pub fn strip_film_base(strip: ArrayView3<u16>, pitch: usize) -> Option<[f64; 3]>
             above += hists[v][c];
             above > samples / 1000
         });
-        // 0x3fff in the OEM's samples; ours, with the black in, end at 65535
-        let level = top.filter(|&v| v < (65535 - 300) >> 2).unwrap_or(0);
+        // the OEM looks for 0x3fff, which its weights, a little under 1 in all, never give; ours, with the
+        // black in, end at 65535, and this is what a block of those comes to
+        let full = (((65535 - 300) >> 2) * weights.iter().sum::<u32>()) >> 16;
+        let level = top.filter(|&v| v < full as usize).unwrap_or(0);
         (300 + 4 * level) as f64
     }))
 }
@@ -187,26 +212,20 @@ pub const LORES_COLS: usize = 250;
 /// (`PIAnselAddScene`): its lo-res buffer, 250 columns and as many rows as the frame gives (375 for a full
 /// frame), the strip crop turned half round; then 12-bit RPD. Ansel lays its sample grid over the picture as
 /// it comes, so the turn is part of the result. (TLB.dll's `AnselOrientation` setting, 270 unless changed,
-/// keeps the buffer as it lies.) Area-averaged in raw space, centred; not before the frame's dust removal.
+/// keeps the buffer as it lies.) Each pixel is the OEM's weighted sum of a block ([`lores_weights`]), centred; not
+/// before the frame's dust removal.
 pub fn lores_image(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32]) -> Array3<i16> {
     let (rh, rw, _) = raw.dim();
     let n = (rw / LORES_COLS).max(1);
     let (h, w) = (rh / n, rw / n);
     let (y0, x0) = ((rh - n * h) / 2, (rw - n * w) / 2);
-    let area = (n * n) as u64;
+    let weights = lores_weights(n);
     let mut small = Array3::<u16>::zeros((h, w, 3));
-    let mut sums = vec![[0u64; 3]; w];
     for (i, mut out) in small.outer_iter_mut().enumerate() {
-        sums.fill([0; 3]);
         let top = y0 + (h - 1 - i) * n;
-        for row in raw.slice(s![top..top + n, x0..x0 + n * w, ..]).outer_iter() {
-            for (x, px) in row.outer_iter().enumerate() {
-                let acc = &mut sums[w - 1 - x / n];
-                (0..3).for_each(|c| acc[c] += px[c] as u64);
-            }
-        }
-        for (mut o, s) in out.outer_iter_mut().zip(&sums) {
-            (0..3).for_each(|c| o[c] = (s[c] / area) as u16);
+        let row = lores_row(raw.slice(s![top..top + n, x0..x0 + n * w, ..]), &weights);
+        for (mut o, level) in out.outer_iter_mut().zip(row.iter().rev()) {
+            (0..3).for_each(|c| o[c] = 300 + 4 * level[c]);
         }
     }
     colour::rpd_image(small.view(), negmat, lut).mapv(|v| rint(v) as i16)
@@ -218,12 +237,19 @@ pub fn lores_image(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32]) -> Array3
 pub const KCDFS_H: usize = 250;
 pub const KCDFS_W: usize = 375;
 
-/// [`analysis_image`] at an explicit landscape size `h x w`.
+/// [`analysis_image`] at an explicit landscape size `h x w`. A full frame's KCDFS thumbnail is not averaged but
+/// TLB.dll's one lo-res picture ([`lores_image`]), a quarter round from how PSI 3 gets it.
 pub fn analysis_image_sized(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32], h: usize, w: usize) -> Array3<i16> {
     let (rh, rw, _) = raw.dim();
     let rotated = rh > rw;
     let (ah, aw) = if rotated { (rw, rh) } else { (rh, rw) };
     let (sy, sx) = (ah / h, aw / w);
+    if rotated && (h, w) == (KCDFS_H, KCDFS_W) && sy == sx && matches!(sy, 4 | 6 | 8) {
+        let mut thumb = lores_image(raw, negmat, lut);
+        thumb.invert_axis(Axis(0));
+        thumb.swap_axes(0, 1);
+        return thumb.as_standard_layout().into_owned();
+    }
     let (y0, x0) = ((ah - sy * h) / 2, (aw - sx * w) / 2);
     let count = (sy * sx) as f32;
     let mut small = Array3::<u16>::zeros((h, w, 3));
@@ -322,12 +348,46 @@ mod tests {
         std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u8 as f32))
     }
 
-    /// Each lo-res pixel is the mean of its block, half round from where the strip has it, at every base and
-    /// for a half frame.
+    /// The DLL's tables: mirrored both ways, and what they add up to.
+    #[test]
+    fn lores_weights_are_the_dlls() {
+        for (n, sum, corner, middle) in [(8usize, 65496, 496, 3478), (6, 65532, 945, 4725), (4, 65532, 2451, 7354)] {
+            let w = lores_weights(n);
+            let at = |y: usize, x: usize| w[y * n + x];
+            assert_eq!((w.len(), w.iter().sum::<u32>()), (n * n, sum));
+            assert_eq!((at(0, 0), at(n / 2, n / 2 - 1)), (corner, middle));
+            for (y, x) in (0..n).flat_map(|y| (0..n).map(move |x| (y, x))) {
+                assert_eq!((at(y, x), at(y, x)), (at(x, y), at(n - 1 - y, x)), "{n}: ({y}, {x})");
+            }
+        }
+        let row = |n: usize, y: usize| lores_weights(n)[y * n..(y + 1) * n].to_vec();
+        assert_eq!(row(8, 2), [645, 843, 1159, 1555, 1555, 1159, 843, 645]);
+        assert_eq!(row(6, 1), [1146, 1575, 2113, 2113, 1575, 1146]);
+        assert_eq!(row(4, 0), [2451, 3289, 3289, 2451]);
+    }
+
+    /// One bright pixel counts by where it is in its block, for PSI 3's picture and KCDFS's alike.
+    #[test]
+    fn lores_weighs_a_pixel_by_its_place() {
+        let lut: Vec<f32> = (0..16384).map(|i| i as f32).collect();
+        for ((y, x), want) in [((8, 16), 496 * 16000 >> 16), ((11, 20), 3478 * 16000 >> 16), ((14, 19), 964 * 16000 >> 16)] {
+            let mut raw = Array3::from_elem((3000, 2000, 3), 300u16);
+            raw.slice_mut(s![y, x, ..]).fill(64300);
+            let lores = lores_image(raw.view(), &identity(), &lut);
+            assert_eq!((lores[(373, 247, 0)] as i32, lores.iter().filter(|&&v| v != lores[(0, 0, 0)]).count()), (want, 3), "({y}, {x})");
+            let thumb = analysis_image_sized(raw.view(), &identity(), &lut, KCDFS_H, KCDFS_W);
+            assert_eq!(thumb[(247, 1, 0)] as i32, want, "({y}, {x})");
+        }
+    }
+
+    /// Each lo-res pixel is the weighted sum of its block, half round from where the strip has it, at every base
+    /// and for a half frame. An even block comes out a hair under its level, as the weights do.
     #[test]
     fn lores_is_the_strip_turned_half_round() {
         let lut: Vec<f32> = (0..16384).map(|i| i as f32).collect();
-        for (rows, cols, n) in [(3000usize, 2000usize, 8usize), (2250, 1500, 6), (1500, 1000, 4), (1504, 2000, 8), (192, 128, 1)] {
+        for (rows, cols, n, sum) in
+            [(3000usize, 2000usize, 8usize, 65496), (2250, 1500, 6, 65532), (1500, 1000, 4, 65532), (1504, 2000, 8, 65496), (192, 128, 1, 65536)]
+        {
             let (h, w) = (rows / n, cols / n);
             // the block's number, which the samples in it lie evenly about
             let raw = Array3::from_shape_fn((rows, cols, 3), |(y, x, c)| {
@@ -337,7 +397,7 @@ mod tests {
             let got = lores_image(raw.view(), &identity(), &lut);
             assert_eq!(got.dim(), (h, w, 3));
             for ((y, x, c), &v) in got.indexed_iter() {
-                assert_eq!(v as usize, 100 + 5 * (h - 1 - y) + 3 * (w - 1 - x) + c, "{rows} x {cols}: ({y}, {x}, {c})");
+                assert_eq!(v as usize, (100 + 5 * (h - 1 - y) + 3 * (w - 1 - x) + c) * sum >> 16, "{rows} x {cols}: ({y}, {x}, {c})");
             }
             // the same from a view that is not contiguous
             let mut wide = Array3::<u16>::zeros((rows, cols + 3, 3));
@@ -356,7 +416,8 @@ mod tests {
     #[test]
     fn film_base_is_measured_over_six_pitches_of_picture() {
         let gap = |from: usize| move |y: usize| (from..from + 60).contains(&y).then_some(20300);
-        let base = |v: f64| Some([v, v + 400.0, v + 800.0]);
+        // one 14-bit step under the strip's own, by the weights
+        let base = |v: f64| Some([v - 4.0, v + 396.0, v + 796.0]);
         // half an inch is 133 lo-res rows, 532 at Base 4; six pitches end 9600 rows on
         assert_eq!(strip_film_base(strip(16000, 4300, |_| None).view(), 1603), base(4300.0));
         assert_eq!(strip_film_base(strip(16000, 4300, gap(5000)).view(), 1603), base(20300.0), "a gap between pictures");
@@ -371,22 +432,22 @@ mod tests {
     #[test]
     fn film_base_is_never_the_open_gate() {
         // six pitches would run on past the film's end, into the gate
-        assert_eq!(strip_film_base(strip(6000, 4300, |_| None).view(), 1603), Some([4300.0, 4700.0, 5100.0]));
+        assert_eq!(strip_film_base(strip(6000, 4300, |_| None).view(), 1603), Some([4296.0, 4696.0, 5096.0]));
         // light all through, and film shorter than a pitch, an inch and 16 rows (400 + 267 + 16 at lo-res)
         assert_eq!(strip_film_base(Array3::from_elem((8000, 1000, 3), 64300).view(), 1603), None);
         let bare = |film: usize| strip_film_base(strip(film, 4300, |_| None).slice(s![..film + 40, .., ..]), 1603);
-        assert_eq!((bare(4 * 682), bare(4 * 683)), (None, Some([4300.0, 4700.0, 5100.0])));
+        assert_eq!((bare(4 * 682), bare(4 * 683)), (None, Some([4296.0, 4696.0, 5096.0])));
         // a channel at the top of the scale has no base
         let mut hot = strip(6000, 4300, |_| None);
         hot.slice_mut(s![40..6040, .., 0]).fill(65535);
-        assert_eq!(strip_film_base(hot.view(), 1603), Some([300.0, 4700.0, 5100.0]));
+        assert_eq!(strip_film_base(hot.view(), 1603), Some([300.0, 4696.0, 5096.0]));
     }
 
     #[test]
     fn film_base_leaves_half_an_inch_at_both_ends_of_a_short_strip() {
         // half an inch is 133 lo-res rows of 4: the window is 532..6000 - 536
         let at = |from: usize| strip_film_base(strip(6000, 4300, |y| (from..from + 40).contains(&y).then_some(20300)).view(), 1603);
-        let (film, light) = (Some([4300.0, 4700.0, 5100.0]), Some([20300.0, 20700.0, 21100.0]));
+        let (film, light) = (Some([4296.0, 4696.0, 5096.0]), Some([20296.0, 20696.0, 21096.0]));
         assert_eq!((at(492), at(532)), (film, light), "the start");
         assert_eq!((at(5424), at(5464)), (light, film), "the end");
     }

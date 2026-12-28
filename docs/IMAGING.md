@@ -168,7 +168,7 @@ cut to 16383 (saturating add and subtract of `0xC000`, `0x10073460`).
 `TLB.dll` does not store the open gate before the film
 ([PROTOCOL.md](PROTOCOL.md#end-of-film)). We found no special treatment of
 open gate that is left inside a picture. Only the film-base measurement has a
-check, and it catches 16383, not the 16000 of a normal open gate.
+check, for 16383, which its input never reaches (see Scene `dmin` below).
 
 ### Ours [C]
 
@@ -647,7 +647,9 @@ Ours, input by input:
   inch before the strip's end, pictures and gaps included, central ¾ of the
   width. Per channel a 16384-bin histogram;
   Tmax = the level the brightest 0.1% of samples exceed, 0 when that is the
-  top of the scale; then through the LUT and NegMatrix. A strip shorter than
+  top of the scale (which never happens: the 8 × 8 weights add up to 65496 of
+  65536, so a clipped area reads 16373, not 16383; ours does leave clipped
+  areas out); then through the LUT and NegMatrix. A strip shorter than
   a pitch, an inch and 16 lo-res rows is not measured. `strip_film_base` does
   the same. Ours, not the OEM's: the strip starts at the first row that is
   not bare light and rows within 1 mm of bare light are left out. TLX's strip
@@ -660,14 +662,16 @@ Ours, input by input:
   found nothing on a roll with a short leader. `picture::film_base` keeps that
   for the Python reference test.
 - **Analysis image** (`lores_image`): the OEM's lo-res picture, portrait,
-  250 columns by 375 rows for a full frame: whole blocks of 8 × 8 pixels
-  (6 × 6 at Base 8, 4 × 4 at Base 4) averaged in raw space, cut to whole
-  numbers, then 12-bit RPD. It is the strip turned half round, because
+  250 columns by 375 rows for a full frame: each pixel the
+  weighted sum of a block of 8 × 8 pixels (6 × 6 at Base 8, 4 × 4 at Base 4) in
+  raw space, cut to a whole number, then 12-bit RPD. The weights are
+  `TLB.dll`'s (`0x10066160`, `0x10066260`, `0x10066120`; PSI 2.4's has the same
+  ones), where a middle pixel of 8 × 8 counts 7 times a corner one. It is the strip turned half round, because
   `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
-  forced at `0x10010e34`); it is the same buffer KCDFS gets. Averaging before
-  ICE and cutting the mean are inferred from the TLX roll (best fit), not
-  read from code. The balance depends on this direction, so a strip fed the
-  other way round gets a somewhat different balance
+  forced at `0x10010e34`); it is the same buffer KCDFS gets.
+  `TLB.dll` makes it line by line during the scan (`0x100246d0`), so before
+  ICE. Its blocks count from the strip's first line, ours from the frame's. The
+  balance depends on the direction, so a strip fed the other way round gets a somewhat different balance
   ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). `analysis_image` (192 × 128
   landscape) is what the retired Python pipeline used; only its reference
   tests still call it.
@@ -1394,7 +1398,7 @@ twice and tops out at 4095), the Noise Filter vertical `lp3` is `[1 2 2] / 5`.
 ### KCDFS: SCP LUT and shifts
 
 `PIKcdfsStartNewRoll(lut, dmin_r, dmin_g, dmin_b)` (dmin from `0x1000d7b0`), `PIKcdfsAddThumbNail` (250 x 375
-portrait thumbnails, the OEM's lo-res rect; an area-weighted box average of the frame, up to 40 frames), `PIKcdfsChainLoop(do_scp = 1, pref_flag)` (the flag, TLB.dll's setting at
+portrait thumbnails, the OEM's lo-res rect; TLB.dll's weighted lo-res picture, up to 40 frames; other formats than the full frame are still averaged evenly to this size), `PIKcdfsChainLoop(do_scp = 1, pref_flag)` (the flag, TLB.dll's setting at
 `+0x4ac` = 1, picks `Preference` mode 5 or 0, which 2.4 treats alike) and
 `PIKcdfsGetShift_{R,G,B}` (`0x10001e50/80/b0`, `i16` at `[frame + 0x39c6/c8/ca]`). `ansel/kcdfs.rs` ports this C core;
 `pakon-oem/src/kcdfs.rs` runs the original under Unicorn for the parity test (entry points `CiColorCorrectionKcdfs` stages `bStep1` `0x10001940`, `bStep2` `0x10001c20` ->
@@ -1858,7 +1862,7 @@ export worker rule".
   refuse the calibration.
 - **SBA against OEM output**: compared with one TLX roll
   ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). With TLX's film-base window
-  we land within 19 RPD of the base that fits its pictures best; per-strip Ansel rolls and the positive mode are not modelled.
+  and lo-res weights our base does as well as one fitted to its pictures; per-strip Ansel rolls and the positive mode are not modelled.
 - **Ansel mode for B&W**: one `TLB.dll` path gives the balance mode word as
   1 for odd film types and 4 otherwise (so 4 for silver B&W and B&W C-41),
   another maps colour negative and both B&W types to 1/2/3 and positive to
