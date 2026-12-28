@@ -677,10 +677,17 @@ split between strips at the `0x91` resend.
 
 The scanner sends no end-of-roll signal [C]. The OEM decides on the host:
 
-- The line level (green [INF]) is compared with the calibrated
-  `DetectFilm_G` and `DetectWhite_G`, rebased from the first 3 lines: film
-  starts when the level drops below `DetectFilm` and ends when it rises back
-  to `DetectWhite`.
+- The mean of each flat-fielded line (green [INF]) is compared with the
+  calibrated `DetectFilm_G` and `DetectWhite_G` (loaded at `0x1002f9c4`).
+  How calibration works these two out was not found.
+- The first 3 lines are averaged, if they are above `DetectFilm`. White
+  becomes that average − 100, and the film threshold moves by the same
+  amount, so the gap between them stays as calibrated (`0x100303e3`).
+- Film starts when the level drops below the film threshold (`0x10030447`).
+  Lines are stored in the strip buffer only from there on (`0x1003033c`,
+  `0x10030617`), so the open gate before the film is never stored.
+- The strip ends when the level is back at the white threshold
+  (`0x1003055e`), or when the buffer is full.
 - `NoFilmTimeOut` (seconds) and `ScanPacketReadyTimeOut` (ms) bound the
   waits.
 
@@ -689,7 +696,9 @@ This implementation (`pakon-scan` `scan`): per 20480-byte chunk, "film" when
 calibration takes the open gate to full scale; only saturated R/G/B reach
 it, IR never does) or, for replayed OEM scans (open gate ~48900), ≥ 60%
 exceed 40000. The roll ends after 24 open-gate chunks following film, or 2
-empty ~5 s read windows after film; no film within ~2 min aborts.
+empty ~5 s read windows after film; no film within ~2 min aborts. Unlike the
+OEM, it keeps some open gate around the film; the film-base measurement skips
+it ([IMAGING.md](IMAGING.md#ansel-scene-balance-sba-c)).
 
 ## Teardown
 

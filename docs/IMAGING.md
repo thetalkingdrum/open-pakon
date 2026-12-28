@@ -162,7 +162,13 @@ passes. The open gate thus normalises to 64000 per column (IR: numerator
 16000 in the 14-bit domain. The smear term is `65536 · (Bmask − Dmask) /
 (Bactive − Dactive)`, kept only when it falls in 1..699, times a running line
 level; it is a column-uniform offset. The `125 · 2³²` constant is also what
-an independent clean-room F-135 driver uses.
+an independent clean-room F-135 driver uses. Anything brighter than 16383 is
+cut to 16383 (saturating add and subtract of `0xC000`, `0x10073460`).
+
+`TLB.dll` does not store the open gate before the film
+([PROTOCOL.md](PROTOCOL.md#end-of-film)). We found no special treatment of
+open gate that is left inside a picture. Only the film-base measurement has a
+check, and it catches 16383, not the 16000 of a normal open gate.
 
 ### Ours [C]
 
@@ -643,8 +649,10 @@ Ours, input by input:
   top of the scale; then through the LUT and NegMatrix. A strip shorter than
   a pitch, an inch and 16 lo-res rows is not measured. `strip_film_base` does
   the same. Ours, not the OEM's: the strip starts at the first row that is
-  not bare light and rows within 1 mm of bare light are left out (where TLX's
-  strip buffer starts against the film is not traced); one value serves the
+  not bare light and rows within 1 mm of bare light are left out. TLX's strip
+  buffer starts at the first line below its film threshold
+  ([PROTOCOL.md](PROTOCOL.md#end-of-film)), so the start is about the same,
+  though the thresholds differ and the 1 mm is ours alone. One value serves the
   whole roll, from the first strip long enough. For half frames and panoramas
   the pitch is that format's [INF]. Until 2026-12-28 we measured the clear
   leader instead, at full resolution, which reads about 25–60 RPD lower and
@@ -1860,8 +1868,9 @@ export worker rule".
 - **F-135+ trilinear leads**: measured leads were implausible on the Plus
   captures; whether its firmware already line-aligns.
 - **Line-start IR dark tail**: cause unknown (a dark scan would tell).
-- **`FN_bFindTmax` window**: where TLX's strip buffer starts against the film,
-  and why the start row is halved.
+- **`FN_bFindTmax` window**: why the start row is halved.
+- **Film detection**: how calibration works out `DetectFilm_G` and
+  `DetectWhite_G`.
 
 ## Provenance
 
