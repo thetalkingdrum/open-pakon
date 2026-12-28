@@ -634,17 +634,22 @@ Ours, input by input:
   base to the lower of the scene `dmin` and the frame's own minimum per
   channel; a scene value at or below the `.dpi`'s `mindmin` counts as none.
   The OEM measures it with `FN_bFindTmax` (`0x10005ae0`, colour negative and
-  B&W only): near the strip start (from 1 inch in [INF]; window length not
-  traced), central ¾ of the width, per channel a 16384-bin histogram, Tmax =
-  the level the brightest 0.1% of samples exceed; then through the LUT and
-  NegMatrix. `sba::film_base` takes the same statistic (99.9th percentile,
-  central ¾) on the clear film between the film's arrival (the first row
-  whose green level falls below 90% of the open gate) and the first frame,
-  1 mm in from each end, at least 2 mm long; `film_base_rpd` converts it.
-  The OEM window starting 1 inch in would be inside frame 1 on a roll, so
-  ours uses the leader. A fogged leader (a roll loaded in daylight) measures
-  dense and changes nothing; on a clear leader most frames move 1–5 RPD, a
-  few up to ~35. The prescan keeps the value with the roll.
+  B&W only), once per strip after framing (`0x1002abc4`), on the strip's
+  lo-res picture (250 columns): from half an inch into the strip (it works
+  out one inch, `25400 · columns / 23700`, and halves it when it looks the
+  row up), over six frame pitches (3206 lines each at Base 16), pictures and
+  gaps included, central ¾ of the width. Per channel a 16384-bin histogram;
+  Tmax = the level the brightest 0.1% of samples exceed, 0 when that is the
+  top of the scale; then through the LUT and NegMatrix. A strip shorter than
+  a pitch, an inch and 16 lo-res rows is not measured. `strip_film_base` does
+  the same. Ours, not the OEM's: the strip starts at the first row that is
+  not bare light and rows within 1 mm of bare light are left out (where TLX's
+  strip buffer starts against the film is not traced); one value serves the
+  whole roll, from the first strip long enough. For half frames and panoramas
+  the pitch is that format's [INF]. Until 2026-12-28 we measured the clear
+  leader instead, at full resolution, which reads about 25–60 RPD lower and
+  found nothing on a roll with a short leader. `picture::film_base` keeps that
+  for the Python reference test.
 - **Analysis image** (`lores_image`): the OEM's lo-res picture, portrait,
   250 columns by 375 rows for a full frame: whole blocks of 8 × 8 pixels
   (6 × 6 at Base 8, 4 × 4 at Base 4) averaged in raw space, cut to whole
@@ -1843,9 +1848,8 @@ export worker rule".
   bright-line interpolation, or the OEM's `CLEANING_REQUIRED` test), or
   refuse the calibration.
 - **SBA against OEM output**: compared with one TLX roll
-  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). The film base TLX hands the
-  balance is not reproduced (the fit wants about 40 RPD more than we
-  measure); per-strip Ansel rolls and the positive mode are not modelled.
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). With TLX's film-base window
+  we land within 19 RPD of the base that fits its pictures best; per-strip Ansel rolls and the positive mode are not modelled.
 - **Ansel mode for B&W**: one `TLB.dll` path gives the balance mode word as
   1 for odd film types and 4 otherwise (so 4 for silver B&W and B&W C-41),
   another maps colour negative and both B&W types to 1/2/3 and positive to
@@ -1856,7 +1860,8 @@ export worker rule".
 - **F-135+ trilinear leads**: measured leads were implausible on the Plus
   captures; whether its firmware already line-aligns.
 - **Line-start IR dark tail**: cause unknown (a dark scan would tell).
-- **`FN_bFindTmax` window**: its length, and the inputs to its start row.
+- **`FN_bFindTmax` window**: where TLX's strip buffer starts against the film,
+  and why the start row is halved.
 
 ## Provenance
 

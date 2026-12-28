@@ -584,19 +584,21 @@ pub struct Meta {
     pub engines: Vec<EngineInfo>,
 }
 
-/// The SBA parameter file for the raw's DX code, and the strip's film base
-/// in RPD (`_sba_inputs`).
-fn sba_inputs(env: &Env, raw: &Path, rgb: ArrayView3<u16>, first_frame: Option<usize>, oem: Option<&Oem>) -> (Option<String>, Option<[i64; 3]>) {
+/// The SBA parameter file for the raw's DX code, and the film base in RPD: that of the first strip long
+/// enough to measure (the OEM measures and balances each strip on its own).
+fn sba_inputs(env: &Env, raw: &Path, rgb: ArrayView3<u16>, strips: &[StripInfo], fmt: Format, oem: Option<&Oem>) -> (Option<String>, Option<[i64; 3]>) {
     let dir = sba::sba_dir(&env.repo);
     let code = film::code_for_raw(raw);
     let dpi = sba::dpi_for(&dir, code.map(|c| c.0), code.map(|c| c.1), sba::SOURCE_NEGATIVE_35).ok();
-    let mut dmin = None;
-    if let (Some(oem), Some(ff), true) = (oem, first_frame, env.sba_dmin) {
-        let rows_per_mm = framing::geometry(rgb.len_of(Axis(1)), Format::Full).1 as f64 / 36.0;
-        if let Some(base) = picture::film_base(rgb, ff, rows_per_mm, 1.0, 2.0) {
-            dmin = Some(picture::film_base_rpd(base, &oem.negmat, &oem.lut));
-        }
-    }
+    let dmin = oem.filter(|_| env.sba_dmin).and_then(|oem| {
+        let (_, _, pitch) = framing::geometry(rgb.len_of(Axis(1)), fmt);
+        let base = if strips.is_empty() {
+            picture::strip_film_base(rgb, pitch)
+        } else {
+            strips.iter().find_map(|s| picture::strip_film_base(rgb.slice(s![s.start..s.end, .., ..]), pitch))
+        };
+        base.map(|b| picture::film_base_rpd(b, &oem.negmat, &oem.lut))
+    });
     (dpi, dmin)
 }
 
@@ -1052,7 +1054,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let small = rgb.slice(s![..;ds, ..;ds, ..]).to_owned();
     let oem = env.oem_path();
     let (sba_dpi, scene_dmin) =
-        if film != FilmKind::Slide { sba_inputs(env, raw, rgb.view(), starts.first().copied(), oem.as_ref()) } else { (None, None) };
+        if film != FilmKind::Slide { sba_inputs(env, raw, rgb.view(), &strip_list, fmt, oem.as_ref()) } else { (None, None) };
     let mut rpd_balance = None;
     let mut flare = None;
     let pos: Picture16Owned = if film == FilmKind::Slide {
