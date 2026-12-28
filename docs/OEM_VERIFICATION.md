@@ -162,7 +162,7 @@ levels, falloff off on both sides, mean / median frame / worst frame:
 |---|---|---|
 | TLX's linear raws, frames 1A–36A | 7.92 / 7.49 / 25.78 | 1.21 / 0.66 / 10.05 |
 | TLX's linear raws, all 39 frames | 10.08 / 7.49 / 69.00 | 1.32 / 0.70 / 10.05 |
-| Our own scan, 8 × 8 averages | 9.74 / 8.69 / 26.75 (34 frames) | 8.63 / 7.41 / 27.75 (35 frames) |
+| Our own scan, 8 × 8 averages | 9.74 / 8.69 / 26.75 (34 frames) | 8.59 / 7.20 / 27.13 (35 frames) |
 
 `main` finds no film base on our scan of this roll, so it ran without one;
 given 589/895/1132 by hand, frames 1A–36A come to 7.75 / 6.98 / 18.10. Its
@@ -185,9 +185,9 @@ default falloff.
   first, because the lo-res picture always has the same direction relative
   to the strip. Our scan of this roll was fed from the other end than TLX's.
   Our scan against TLX's TIFFs (35 frames, 8 × 8 averages): 8.40 before the
-  fixes, 8.77 after the first four and 8.63 with the lo-res weights. With our
-  thumbnails turned to TLX's direction it went from 6.51 to 5.66 with the
-  weights, and with TLX's own thumbnails from 4.83 to 5.18. So the full
+  fixes, 8.77 after the first four, 8.63 with the lo-res weights and 8.59 with
+  the smear. With our thumbnails turned to TLX's direction: 6.51, 5.66 and 6.02;
+  with TLX's own thumbnails: 4.83, 5.18 and 5.19. So the full
   scan-to-picture result is not confirmed: that takes a scan fed in the same direction.
 - **What the 4.83 is** (measured before the lo-res weights). On frames 1A–36A (all 36, so 5.21 here), with TLX's own
   thumbnails: 5.21 as compared before, 3.48 once our pictures are aligned to
@@ -309,8 +309,8 @@ inside and outside the DLLs:
 1. **End-to-end against TLX is only partly closed.** The roll above settles
    the flat-field scaling, the density LUT, the analysis image's size and
    direction and weights, and how the film base is measured. Still open: where in the strip TLX's
-   lo-res rows start for each frame, a comparison with the film fed in the same direction, framing, per-strip
-   Ansel roll splitting, and the smear term, which we leave out.
+   lo-res rows start for each frame, a comparison with the film fed in the same direction, framing, the
+   dark table's level and IR light, and per-strip Ansel roll splitting.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base
    F-135 E-6 slide roll rebuilt 9–21% in blown highlights; root cause is
