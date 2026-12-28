@@ -176,17 +176,27 @@ drift   = mean(bright[0:black_px]) − mean(dark[0:black_px])
 ```
 
 The open gate lands at 64300; `(v − 300) / 4` then gives the OEM's 16000.
-The smear term is left out (it measured 0 on serial 3054).
+The smear term is left out. With the 20-pixel window we used before it came
+out as 0 on serial 3054; with the OEM's 6 it is not 0 on the units we have
+tables for (R/G/B 87/19/7 on F-135+ 17157, 71/19/6 on F-135 2233).
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
   `--scan-code` writes it to the `flat` section of the raw's sidecar
   (`pakon-scan/src/calib.rs`, `flat_json`). Fields: `line_px`, `px0`,
-  `black_px` (20 at Base 16, scaled with the width), per-channel `dark` and
+  `black_px` (6, or 3 dual-tap at Base 4, as in `CalibrateLEDs`), per-channel
+  `dark` and
   `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`,
   `row_samples`, `ir_lane`. The decoder prefers the raw's own file, else
   an archive file that covers the scan width (`find_flat_field`).
   `PAKON_FLAT=0` turns it off.
+- **Black pixels.** Only the first 6 pixels (3 dual-tap) are dark; the light
+  starts at pixel 8–9 on 17157 and 2233. Older files recorded 20/15/10, which
+  took part of the lit ramp for drift (about 9000–10000 counts instead of
+  6–79 on 17157) and made the gain about 20% too high. `load_flat_field` caps
+  the recorded number at 6 (3 at Base 4), so old scans and archives come out
+  right without a new calibration. The search for the block's edge in reads
+  without a line marker is a different number and stays at 20 (`EDGE_PX`).
 - **Column mapping.** Scan column `j` is calibration pixel `Offset − 6 + j`
   (`px0`): the calibration window starts at pixel 6 (`reg4 = 6`), the scan
   window at the EEPROM Offset. Confirmed on hardware: the empty gate shows
@@ -338,13 +348,16 @@ and never called.
 ### Density LUT [C]
 
 ```
-LUT[i] = 3500 · log10(16383 / i),   i = 1 … 16383;   LUT[0] = 0x3FFF
+LUT[i] = floor(3500 · log10(16383 / i)),   i = 1 … 16383;   LUT[0] = 0x3FFF
 ```
 
 16384 entries, 3500 codes per density decade. It is the tonal flip of the
-negative. The OEM ships the same curve as `_ClientColNegLut.txt`, which fits
-this formula with zero error over all 16384 entries. `c41_lut` in
-`colour.rs` builds it in f64 and stores f32. The engine builds an identical
+negative. The table is u16, so the fraction is cut off: on the 17157 roll
+saved by TLX, the cut table gives 99.99% of 702 million RPD samples exactly,
+the uncut one 85.5% (0.14 codes too high on average). The OEM ships the same
+curve, with its decimals, as `_ClientColNegLut.txt`. `c41_lut` in `colour.rs`
+builds it in f64, cuts it, and stores the whole numbers as f32. The engine
+builds an identical
 second copy for positives (`FUN_1000dfc0(2)`, LUT `+0x44` vs `+0x40`), so the
 two differ only if client override files are present.
 
@@ -632,9 +645,18 @@ Ours, input by input:
   ours uses the leader. A fogged leader (a roll loaded in daylight) measures
   dense and changes nothing; on a clear leader most frames move 1–5 RPD, a
   few up to ~35. The prescan keeps the value with the roll.
-- **Analysis image** (`analysis_image`): the frame rotated to landscape,
-  area-averaged in raw space to 192 × 128 (centred), then 12-bit RPD. The
-  OEM's analysis size is not traced.
+- **Analysis image** (`lores_image`): the OEM's lo-res picture, portrait,
+  250 columns by 375 rows for a full frame: whole blocks of 8 × 8 pixels
+  (6 × 6 at Base 8, 4 × 4 at Base 4) averaged in raw space, cut to whole
+  numbers, then 12-bit RPD. It is the strip turned half round, because
+  `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
+  forced at `0x10010e34`); it is the same buffer KCDFS gets. Averaging before
+  ICE and cutting the mean are inferred from the TLX roll (best fit), not
+  read from code. The balance depends on this direction, so a strip fed the
+  other way round gets a somewhat different balance
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). `analysis_image` (192 × 128
+  landscape) is what the retired Python pipeline used; only its reference
+  tests still call it.
 - **The roll.** The export balances the confirmed frames against the
   prescan's frames (the whole roll), as the OEM balances against the roll,
   not against the pictures picked. The preview strip gets the roll's mean
@@ -1800,8 +1822,8 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 
 | Part | Result |
 |---|---|
-| decode, registration, flat field | bit-exact |
-| OEM colour (LUT, NegMatrix, adjustments, unsharp, `rpd.pf` table, grey) | bit-exact |
+| decode, registration, flat field | bit-exact with Python's 20 black pixels; the pipeline now uses the OEM's 6 |
+| OEM colour (LUT before its fraction was cut, NegMatrix, adjustments, unsharp, `rpd.pf` table, grey) | bit-exact |
 | Dmin, roll balance | bit-exact |
 | slide (exact density, `ColRevLut1`, `romm.pf`, gaps, flare) | bit-exact |
 | framing, all formats, both polarities | exact |
@@ -1811,7 +1833,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | Ansel analyses (SBA, FOS, SCP, flesh, CNA, DRA, ContrastAdjust) and KCDFS against the DLLs | bit-exact (`pakon-oem/tests/native.rs`) |
 | fallback `invert_c41` | bit-exact |
 | fallback `render_jpeg` | mean 0.43 codes (see above) |
-| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF bit-identical |
+| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF was bit-identical at the time of the port; the export has since moved to the OEM's flat field, LUT, analysis image and CMM, so `pakon-roll/tests/roll.rs` no longer describes it |
 
 Measured speed (Apple M4 Pro): decode of a whole 1.9 GB roll 2.0 s; OEM
 render 38 ms per Base 16 frame; our own ICE 0.7 s per frame; SBA roll stage
@@ -1847,10 +1869,10 @@ export worker rule".
 - **Dust in the calibration gate**: detect and repair it automatically (the
   bright-line interpolation, or the OEM's `CLEANING_REQUIRED` test), or
   refuse the calibration.
-- **SBA against OEM output**: no TLX reference scan of a strip we can
-  rescan yet (the SCP stage is not checked against it either); the OEM's
-  analysis image size, per-strip Ansel rolls, and the
-  positive mode are not modelled.
+- **SBA against OEM output**: compared with one TLX roll
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). The film base TLX hands the
+  balance is not reproduced (the fit wants about 40 RPD more than we
+  measure); per-strip Ansel rolls and the positive mode are not modelled.
 - **Ansel mode for B&W**: one `TLB.dll` path gives the balance mode word as
   1 for odd film types and 4 otherwise (so 4 for silver B&W and B&W C-41),
   another maps colour negative and both B&W types to 1/2/3 and positive to

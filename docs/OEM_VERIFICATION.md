@@ -125,6 +125,51 @@ design, mean error 0.24–0.69 levels, see below).
 | Core defect detection & rebuild | `DMLDICEBegin` / `DMLDICEProcess` (`FUN_10001550`) | Two internal rebuild paths (`width <= 1999` vs `>= 2000`, capping neighbour weight at `1.0` vs `0.99`) and two leak-sampling strides (`< 1M` vs `>= 1M` pixels). Negative indexes read before the lift table, inside DICE's `0xc38d0`-byte heap block (~801 KB), which Windows allocates zeroed from `VirtualAlloc` (`_ => 0.0` in `dice.rs`). | 0 diffs across all 4 planes on 64 randomized dusty scans at each x87 precision (128 total), plus 20 degenerate IR edge cases at 53-bit only. | `pakon-oem/tests/dice_native.rs` |
 | Base F-135 red-in-IR crosstalk | `TLB.dll` (`IrCrossTalkFactor`) | Base F-135 infrared reads 6.2–11.0% brighter in the brightest eighth of red than in the darkest; DICE measures a 4.0–4.2% red-to-IR leak (above its 3.5% cutoff), jumps to the 14% threshold, and leaves dust/hairs behind. `TLB.dll` subtracts `R / 10` before DICE on the base F-135 only (would harm F-135+). **Difference from OEM:** `TLB.dll` applies this to every film type on the base F-135; our pipeline applies it to colour negatives only (see [SLIDE_ICE.md](SLIDE_ICE.md)). | Added `ice::take_out_red` for base F-135 colour negatives (`PAKON_OEM_IR_CROSSTALK=0` disables). | `ice.rs`, `pakon-roll` tests |
 
+## End-to-end check against TLX (F-135+ 17157)
+
+One C-41 roll (DX 95/7, 39 pictures) was scanned in TLX (PSI 3 Standard) in
+a Windows VM and saved as linear raw without ICE, linear raw with ICE, 12-bit
+RPD, and TIFF. The same roll was scanned with `open-pakon` on the same
+scanner. The scans are not in the repo.
+
+> **This VM has the community no-falloff mod, and it reached TLX.** Set
+> `PAKON_OEM_FALLOFF=0` when comparing with this roll (with falloff on, the
+> mean error of the thumbnail check below goes from 2.8 to 10.9 levels).
+> Factory PSI 3 applies falloff, so our default stays on. The "no noise
+> reduction" setting in the PSI 3 UI did not reach TLX: NRA was active.
+
+**Found and fixed**
+
+| Stage | What was wrong | Before | After |
+|---|---|---|---|
+| Flat field | 20 "black" pixels instead of `CalibrateLEDs`' 6 (3 dual-tap; `0x10020dc0`) | our linear / TLX linear, R/G/B: 1.218 / 1.202 / 1.200; first 112 columns against the centre +4.8% | 1.007 / 1.009 / 1.015; −0.1% |
+| Density LUT | fraction not cut to u16 | 85.53% of 702,000,000 RPD samples exact, +0.143 codes on average | 99.99% exact, +0.00002 (every sample more than 1 off is on the ICE seam, x 1498–1502) |
+| Analysis image | 192 × 128 landscape instead of the 250 × 375 portrait lo-res picture | TLX's own linear raws through our colour path against its TIFFs: mean 6.70 levels, median frame 4.90 | mean 2.75, median 1.71 |
+
+The linear ratios are the median over 35 frames that could be lined up
+between the two scans (correlation above 0.97).
+
+**Not reproduced yet**
+
+- **Film base.** With a film base fitted to the TIFFs (R/G/B 629/935/1168)
+  the analysis-image row falls to a mean of 1.16 and a median of 0.52. We
+  measure 589/895/1132 on our scan, and with those values the mean is 2.93.
+  What TLX measures is not traced (the `FN_bFindTmax` window).
+- **Feed direction.** The balance depends on which end of the film went in
+  first, because the lo-res picture always has the same direction relative
+  to the strip. Our scan of this roll was fed from the other end than TLX's.
+  Our scan against TLX's TIFFs (35 frames, 8 × 8 averages, our measured film
+  base): 8.40 before the fixes, 9.31 after them, and 6.38 when our thumbnails
+  are turned to TLX's direction. So the full scan-to-picture result is not
+  confirmed: that takes a scan fed in the same direction.
+
+**Digital ICE's IR scale.** Our IR open gate is `0.9 × 65535` (58981), TLB's
+is 60000. Scaling our IR by 60000 / 58981.5 on 15 stretches of this roll (90
+million pixels) changed the number of rebuilt pixels from 503,260 to 503,284;
+594 pixels switched, 0.04% of the samples changed at all, and 0.0004% changed by
+more than 100 of 16383 levels. It makes no practical difference on colour
+negative.
+
 ## Audit of never-run OEM code (Section 6)
 
 Every never-run block in the seven decompiled files listed below
@@ -198,7 +243,9 @@ Run from `rust/`. Counts and PSI 2.4 rows below are for `native-complete`
 (`0d600a9`: 319 tests passed with all real-DLL folders set, excluding
 `pakon-app` and `PAKON_GOLDEN*`); on the standalone native-ports branch
 (`b4fe5de`), `pakon-oem` has 42 tests and `PAKON_PSI24_FILM` / the
-`psi24-exact-cmm` and `psi24-fixes` tests are not present.
+`psi24-exact-cmm` and `psi24-fixes` tests are not present. With the TLX
+fixes above on top of `583ba85`: 315 passed (273 core, 42 `pakon-oem`), same
+folders set, same exclusions.
 
 When sharing `CARGO_TARGET_DIR` across multiple git worktrees, verify the
 `Compiling` paths or `touch` edited sources so Cargo does not reuse a
@@ -213,7 +260,7 @@ test binary compiled with another checkout's `CARGO_MANIFEST_DIR`.
 | PSI 2.4 `1.look` + `film2b` | `PAKON_PSI24_REF=<1.look> PAKON_PSI24_FILM=<film2b> cargo test --locked -p pakon-image --test psi24_ref` | 4-frame `1.look` exact render + KCDFS parity, plus 8-frame `psi24-film2b` pre-EBP `s0` and final render parity. |
 | PSI 2.4 KCDFS real DLL | `PAKON_PSI24_KCDFS=<kcdfs dir> cargo test --locked -p pakon-image --test kcdfs_real` | 25-frame Windows KCDFS roll (19 queried frames): SCP LUTs + all queried frame shifts — 0 diffs. |
 | PSI 2.4 OEM decisions | `PAKON_OEM_RAWS=<dir> cargo test --locked -p pakon-image --test psi24_real_decisions` | Pins `hq_params` / `hq_params_fast` across multi-threaded loops on real Base 16 raws. |
-| Python reference parity | `PAKON_GOLDEN=<dir>` / `PAKON_GOLDEN_ROLL=<dir>` | Bit-exact parity with the retired `python-final` pipeline. |
+| Python reference parity | `PAKON_GOLDEN=<dir>` / `PAKON_GOLDEN_ROLL=<dir>` | Bit-exact parity with the retired `python-final` pipeline, given Python's own LUT and black-pixel count (the `PAKON_GOLDEN` part has not been rerun since those changed). The whole-roll test (`PAKON_GOLDEN_ROLL`) compares the current export and is expected to fail. |
 
 ## Remaining open gaps
 
@@ -221,18 +268,13 @@ Every stage our colour-negative export uses is checked against the DLLs,
 except the approximate saturation/tone delta. These gaps remain, both
 inside and outside the DLLs:
 
-1. **No end-to-end comparison against a roll saved by TLX on Windows.**
-   All real-DLL captures drove `PakonIMAu.dll` directly with analysis
-   thumbnails built by our own pipeline. Scanning one C-41 roll in TLX
-   (saving raw + exported TIFFs/JPEGs) and comparing against `open-pakon`
-   on the same strip will verify the `TLB.dll` glue: flat-field scaling,
-   analysis thumbnail generation, framing, and per-strip Ansel roll
-   splitting.
-2. **Digital ICE upstream IR open-gate scale & slide highlight anomaly.**
-   `DMLDICELib.dll` itself is verified bit-exact under Unicorn, but our
-   flat-fielded IR open gate is normalized to `0.9 × 65535` (whereas
-   `TLB.dll`'s flat-field numerator for IR is `60000` vs `64000` for RGB)
-   and has not been checked against a TLX pre/post-ICE capture. One base
+1. **End-to-end against TLX is only partly closed.** The roll above settles
+   the flat-field scaling, the density LUT, and the analysis image's size
+   and direction. Still open: the film base TLX passes to the balance, a
+   comparison with the film fed in the same direction, framing, per-strip
+   Ansel roll splitting, and the smear term, which we leave out.
+2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
+   out as a practical difference on colour negative (see above). One base
    F-135 E-6 slide roll rebuilt 9–21% in blown highlights; root cause is
    still open (see [SLIDE_ICE.md](SLIDE_ICE.md)).
 3. **B&W Ansel mode & grey conversion.** `TLB.dll` has two paths mapping
