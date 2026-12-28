@@ -21,6 +21,8 @@ use crate::RAW_BLACK;
 pub struct FlatJson {
     pub line_px: usize,
     pub px0: usize,
+    /// The dark pixels before the scan window, as recorded: 20 (scaled with the width) before
+    /// 2026-12-28, more than the sensor has ([`optical_black`]).
     pub black_px: usize,
     pub dark: Vec<Vec<f64>>,
     pub bright: Vec<Vec<f64>>,
@@ -92,11 +94,23 @@ fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }
 
+/// The most pixels at the start of a line of `width` scan pixels that no light reaches, as `TLB.dll`
+/// `CalibrateLEDs` averages them: 6, or 3 at Base 4 (dual-tap).
+fn optical_black(width: usize) -> usize {
+    if width <= 1000 { 3 } else { 6 }
+}
+
 /// The flat field for scan columns `0..width`. A slide scan runs its LEDs
 /// brighter than the calibration, so its gain is scaled by calibration duty
-/// / scan duty per channel; other films keep the OEM behaviour.
+/// / scan duty per channel; other films keep the OEM behaviour. The black
+/// drift is that of the optically black pixels, however many `ff` names.
 pub fn load_flat_field(ff: &FlatJson, width: usize) -> Result<Flat, String> {
-    let (lp, px0, nb) = (ff.line_px, ff.px0, ff.black_px);
+    flat_field(ff, width, ff.black_px.min(optical_black(width)))
+}
+
+/// [`load_flat_field`] with the black drift over the line's first `nb` pixels.
+pub fn flat_field(ff: &FlatJson, width: usize, nb: usize) -> Result<Flat, String> {
+    let (lp, px0) = (ff.line_px, ff.px0);
     if lp.checked_sub(px0) != Some(width) {
         return Err(format!("flat field covers {} columns, the scan has {width}", lp as i64 - px0 as i64));
     }
@@ -141,4 +155,42 @@ pub fn apply_flat_field(rgb: &mut Array3<u16>, flat: &Flat) {
             *v = (x + 0.5) as u16;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line like serial 17157's: 9 black pixels, then the ramp up to the light.
+    fn line(width: usize, px0: usize, black_px: usize) -> FlatJson {
+        let lp = width + px0;
+        let bright = |p: usize| if p < 9 { 388.0 } else { (12000.0 + 1500.0 * (p - 9) as f64).min(60300.0) };
+        serde_json::from_value(serde_json::json!({
+            "line_px": lp, "px0": px0, "black_px": black_px,
+            "dark": vec![vec![310.0; lp]; 3],
+            "bright": vec![(0..lp).map(bright).collect::<Vec<_>>(); 3],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_drift_is_the_black_pixels_not_the_ramp() {
+        // drift 78 at every base, whether the file says 20 (before 2026-12-28), 6 or 3
+        for (width, px0, recorded) in [(2000, 62, 20), (2000, 62, 6), (1500, 46, 15), (1500, 46, 6), (1000, 31, 10), (1000, 31, 3)] {
+            let f = load_flat_field(&line(width, px0, recorded), width).unwrap();
+            assert_eq!(f.gain[(width / 2, 0)], (64000.0f64 / (60300.0 - 310.0 - 78.0)) as f32, "{width} px, {recorded} recorded");
+        }
+        // over 20 pixels it takes in the ramp
+        assert!(flat_field(&line(2000, 62, 20), 2000, 20).unwrap().gain[(1000, 0)] > 1.2);
+    }
+
+    #[test]
+    fn the_open_gate_comes_out_level() {
+        let ff = line(2000, 62, 20);
+        let f = load_flat_field(&ff, 2000).unwrap();
+        let mut gate = Array3::from_shape_fn((1, 2000, 3), |(_, x, c)| ff.bright[c][62 + x] as u16);
+        apply_flat_field(&mut gate, &f);
+        // 64000 over black, and what the black drifted by
+        assert!(gate.iter().all(|&v| (64300..64500).contains(&v)));
+    }
 }

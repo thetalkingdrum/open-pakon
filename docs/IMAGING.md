@@ -176,17 +176,27 @@ drift   = mean(bright[0:black_px]) − mean(dark[0:black_px])
 ```
 
 The open gate lands at 64300; `(v − 300) / 4` then gives the OEM's 16000.
-The smear term is left out (it measured 0 on serial 3054).
+The smear term is left out. With the 20-pixel window we used before it came
+out as 0 on serial 3054; with the OEM's 6 it is not 0 on the units we have
+tables for (R/G/B 87/19/7 on F-135+ 17157, 71/19/6 on F-135 2233).
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
   `--scan-code` writes it to the `flat` section of the raw's sidecar
   (`pakon-scan/src/calib.rs`, `flat_json`). Fields: `line_px`, `px0`,
-  `black_px` (20 at Base 16, scaled with the width), per-channel `dark` and
+  `black_px` (6, or 3 dual-tap at Base 4, as in `CalibrateLEDs`), per-channel
+  `dark` and
   `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`,
   `row_samples`, `ir_lane`. The decoder prefers the raw's own file, else
   an archive file that covers the scan width (`find_flat_field`).
   `PAKON_FLAT=0` turns it off.
+- **Black pixels.** Only the first 6 pixels (3 dual-tap) are dark; the light
+  starts at pixel 8–9 on 17157 and 2233. Older files recorded 20/15/10, which
+  took part of the lit ramp for drift (about 9000–10000 counts instead of
+  6–79 on 17157) and made the gain about 20% too high. `load_flat_field` caps
+  the recorded number at 6 (3 at Base 4), so old scans and archives come out
+  right without a new calibration. The search for the block's edge in reads
+  without a line marker is a different number and stays at 20 (`EDGE_PX`).
 - **Column mapping.** Scan column `j` is calibration pixel `Offset − 6 + j`
   (`px0`): the calibration window starts at pixel 6 (`reg4 = 6`), the scan
   window at the EEPROM Offset. Confirmed on hardware: the empty gate shows
@@ -1773,7 +1783,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 
 | Part | Result |
 |---|---|
-| decode, registration, flat field | bit-exact |
+| decode, registration, flat field | bit-exact with Python's 20 black pixels; the pipeline now uses the OEM's 6 |
 | OEM colour (LUT, NegMatrix, adjustments, unsharp, `rpd.pf` table, grey) | bit-exact |
 | Dmin, roll balance | bit-exact |
 | slide (exact density, `ColRevLut1`, `romm.pf`, gaps, flare) | bit-exact |

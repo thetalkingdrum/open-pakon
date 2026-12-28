@@ -403,3 +403,25 @@ fn films() {
         assert!(scan[c] <= period - 2);
     }
 }
+
+/// The black pixels the OEM averages, and the wider dark start lines are aligned on. Light reaches a line's
+/// pixels from the 9th or 10th on (serials 17157, 2233), dim at first: the narrow window would put the line late.
+#[test]
+fn black_pixels_and_the_edge() {
+    assert_eq!([lc::black_px(false), lc::black_px(true)], [6, 3]);
+    assert_eq!([2000, 1500, 1000].map(lc::edge_px), [20, 15, 10]);
+    const PX: usize = 2062;
+    const L: usize = 4 * PX;
+    const START: usize = 1234;
+    let line: Vec<u16> = (0..L)
+        .map(|i| {
+            let ir = i >= 3 * PX;
+            let p = if ir { i - 3 * PX } else { i / 3 };
+            let top = if ir { 38000 } else { 60000 };
+            if p < 9 { 300 } else { (10000 + 1600 * (p - 9)).min(top) as u16 }
+        })
+        .collect();
+    let s: Vec<u16> = (0..8 * L).map(|i| line[(START + i) % L]).collect();
+    assert_eq!(lc::find_origin(&s, PX, lc::edge_px(2000), 3000.0), Some(L - START));
+    assert_ne!(lc::find_origin(&s, PX, lc::black_px(false), 3000.0), Some(L - START));
+}

@@ -342,10 +342,11 @@ streams lines continuously. Measured on serial 3054 [C]:
   (An earlier IR-on probe reported no marker; the later IR-off work found it
   in every mode.) Where a read starts within a line varies from read to
   read, so each read is aligned on the marker. Aligning instead on the
-  black-to-lit step at the start of each block assumes 20 black pixels and
-  lands early on a unit whose IR block has fewer (serial 1101).
-- The first ~20–22 pixels of each block are optically black; the level
-  ramps to the open-gate level by pixel ~37 (Base 16).
+  black-to-lit step at the start of each block expects the step at pixel 20
+  and lands early on a unit whose IR block has fewer (serial 1101).
+- The first 6 pixels of each block are optically black (3 dual-tap). Light
+  starts at pixel 8–9 (17157 and 2233), rises steeply around pixel 20 and
+  reaches the open-gate level by pixel ~37 (Base 16).
 - Scan column `j` is calibration pixel `Offset − 6 + j` (the scan window
   starts at the EEPROM Offset, the calibration window at 6) [C: the empty
   gate profile matches column for column].
@@ -410,7 +411,7 @@ This implementation uses 0.12 / 0.12 / 0.12 / 0.08 for slide instead of the
   `gain[c] = min(125 × 2³² / den, 0x3FFFF)` (IR: `0x7530000000`), a 16.16
   fixed-point gain that takes the open gate to 64000 (IR 60000);
 - smear = `65536 × (Bmask − Dmask) / (Bactive − Dactive)`, kept only within
-  1..699 (0 on serial 3054);
+  1..699 (IMAGING.md has measured values; we do not apply it);
 - applied per line as `(raw − dark[c]) × gain[c] / 2¹⁸`, so the open gate
   lands at 16000 in the 14-bit domain. Details in [IMAGING.md](IMAGING.md).
 

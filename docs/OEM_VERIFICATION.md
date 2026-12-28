@@ -125,6 +125,27 @@ design, mean error 0.24–0.69 levels, see below).
 | Core defect detection & rebuild | `DMLDICEBegin` / `DMLDICEProcess` (`FUN_10001550`) | Two internal rebuild paths (`width <= 1999` vs `>= 2000`, capping neighbour weight at `1.0` vs `0.99`) and two leak-sampling strides (`< 1M` vs `>= 1M` pixels). Negative indexes read before the lift table, inside DICE's `0xc38d0`-byte heap block (~801 KB), which Windows allocates zeroed from `VirtualAlloc` (`_ => 0.0` in `dice.rs`). | 0 diffs across all 4 planes on 64 randomized dusty scans at each x87 precision (128 total), plus 20 degenerate IR edge cases at 53-bit only. | `pakon-oem/tests/dice_native.rs` |
 | Base F-135 red-in-IR crosstalk | `TLB.dll` (`IrCrossTalkFactor`) | Base F-135 infrared reads 6.2–11.0% brighter in the brightest eighth of red than in the darkest; DICE measures a 4.0–4.2% red-to-IR leak (above its 3.5% cutoff), jumps to the 14% threshold, and leaves dust/hairs behind. `TLB.dll` subtracts `R / 10` before DICE on the base F-135 only (would harm F-135+). **Difference from OEM:** `TLB.dll` applies this to every film type on the base F-135; our pipeline applies it to colour negatives only (see [SLIDE_ICE.md](SLIDE_ICE.md)). | Added `ice::take_out_red` for base F-135 colour negatives (`PAKON_OEM_IR_CROSSTALK=0` disables). | `ice.rs`, `pakon-roll` tests |
 
+## End-to-end check against TLX (F-135+ 17157)
+
+One C-41 roll (DX 95/7, 39 pictures) was scanned in TLX (PSI 3 Standard) in
+a Windows VM and saved as linear raw without ICE, linear raw with ICE, 12-bit
+RPD, and TIFF. The same roll was scanned with `open-pakon` on the same
+scanner. The scans are not in the repo.
+
+> **This VM has the community no-falloff mod, and it reached TLX.** Set
+> `PAKON_OEM_FALLOFF=0` when comparing with this roll.
+> Factory PSI 3 applies falloff, so our default stays on. The "no noise
+> reduction" setting in the PSI 3 UI did not reach TLX: NRA was active.
+
+**Found and fixed**
+
+| Stage | What was wrong | Before | After |
+|---|---|---|---|
+| Flat field | 20 "black" pixels instead of `CalibrateLEDs`' 6 (3 dual-tap; `0x10020dc0`) | our linear / TLX linear, R/G/B: 1.218 / 1.202 / 1.200; first 112 columns against the centre +4.8% | 1.007 / 1.009 / 1.015; −0.1% |
+
+The linear ratios are the median over 35 frames that could be lined up
+between the two scans (correlation above 0.97).
+
 ## Audit of never-run OEM code (Section 6)
 
 Every never-run block in the seven decompiled files listed below
