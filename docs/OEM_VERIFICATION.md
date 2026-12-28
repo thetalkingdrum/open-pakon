@@ -145,23 +145,26 @@ scanner. The scans are not in the repo.
 | Flat field | 20 "black" pixels instead of `CalibrateLEDs`' 6 (3 dual-tap; `0x10020dc0`) | our linear / TLX linear, R/G/B: 1.218 / 1.202 / 1.200; first 112 columns against the centre +4.8% | 1.007 / 1.009 / 1.015; −0.1% |
 | Density LUT | fraction not cut to u16 | 85.53% of 702,000,000 RPD samples exact, +0.143 codes on average | 99.99% exact, +0.00002 (every sample more than 1 off is on the ICE seam, x 1498–1502) |
 | Analysis image | 192 × 128 landscape instead of the 250 × 375 portrait lo-res picture | TLX's own linear raws through our colour path against its TIFFs: mean 6.70 levels, median frame 4.90 | mean 2.75, median 1.71 |
+| Film base | measured on the clear leader instead of over six frame pitches of the lo-res picture (`FN_bFindTmax`, `0x10005ae0`) | 589/895/1132; TLX's linear raws through our colour path: mean 2.93 levels, median frame 2.45 | 648/930/1177; mean 1.85, median 1.10 |
 
-The linear ratios are the median over 35 frames that could be lined up
-between the two scans (correlation above 0.97).
+The analysis-image row was measured without a film base, the film-base row
+with the first three fixes in. The linear ratios are the median over 35
+frames that could be lined up between the two scans (correlation above 0.97).
 
 **Not reproduced yet**
 
-- **Film base.** With a film base fitted to the TIFFs (R/G/B 629/935/1168)
-  the analysis-image row falls to a mean of 1.16 and a median of 0.52. We
-  measure 589/895/1132 on our scan, and with those values the mean is 2.93.
-  What TLX measures is not traced (the `FN_bFindTmax` window).
+- **Film base, the rest.** A film base fitted to the TIFFs (R/G/B
+  629/935/1168) gives a mean of 1.16 and a median of 0.52. Our scan was fed
+  from the other end than TLX's; measured from TLX's end it gives
+  643/940/1179 (mean 1.57, median 1.05). Whether what is left is the film
+  base, or the fit making up for something else, is open.
 - **Feed direction.** The balance depends on which end of the film went in
   first, because the lo-res picture always has the same direction relative
   to the strip. Our scan of this roll was fed from the other end than TLX's.
-  Our scan against TLX's TIFFs (35 frames, 8 × 8 averages, our measured film
-  base): 8.40 before the fixes, 9.31 after them, and 6.38 when our thumbnails
-  are turned to TLX's direction. So the full scan-to-picture result is not
-  confirmed: that takes a scan fed in the same direction.
+  Our scan against TLX's TIFFs (35 frames, 8 × 8 averages): 8.40 before the
+  fixes and 8.77 after all four. With our thumbnails turned to TLX's direction
+  it is 6.51, and with TLX's own thumbnails 4.83. So the full
+  scan-to-picture result is not confirmed: that takes a scan fed in the same direction.
 
 **Digital ICE's IR scale.** Our IR open gate is `0.9 × 65535` (58981), TLB's
 is 60000. Scaling our IR by 60000 / 58981.5 on 15 stretches of this roll (90
@@ -244,7 +247,7 @@ Run from `rust/`. Counts and PSI 2.4 rows below are for `native-complete`
 `pakon-app` and `PAKON_GOLDEN*`); on the standalone native-ports branch
 (`b4fe5de`), `pakon-oem` has 42 tests and `PAKON_PSI24_FILM` / the
 `psi24-exact-cmm` and `psi24-fixes` tests are not present. With the TLX
-fixes above on top of `583ba85`: 315 passed (273 core, 42 `pakon-oem`), same
+fixes above on top of `583ba85`: 317 passed (275 core, 42 `pakon-oem`), same
 folders set, same exclusions.
 
 When sharing `CARGO_TARGET_DIR` across multiple git worktrees, verify the
@@ -269,9 +272,9 @@ except the approximate saturation/tone delta. These gaps remain, both
 inside and outside the DLLs:
 
 1. **End-to-end against TLX is only partly closed.** The roll above settles
-   the flat-field scaling, the density LUT, and the analysis image's size
-   and direction. Still open: the film base TLX passes to the balance, a
-   comparison with the film fed in the same direction, framing, per-strip
+   the flat-field scaling, the density LUT, the analysis image's size and
+   direction, and where the film base is measured. Still open: the last of the film base (up to
+   19 RPD), a comparison with the film fed in the same direction, framing, per-strip
    Ansel roll splitting, and the smear term, which we leave out.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base
