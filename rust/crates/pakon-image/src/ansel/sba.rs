@@ -922,7 +922,8 @@ impl RollBalance {
     }
 }
 
-/// Per-frame balances for analysis images (12-bit RPD, landscape), balanced
+/// Per-frame balances for analysis images (12-bit RPD, turned as the OEM has them:
+/// [`super::picture::lores_image`]), balanced
 /// against `roll` (the whole roll's analysis images; default the frames), and
 /// the roll's SCP LUTs when that stage ran. The OEM balances against the
 /// roll, not the frames picked. `dir`: `oem/ansel/sba`; `dpi`: a file of its `SbaDPI`.

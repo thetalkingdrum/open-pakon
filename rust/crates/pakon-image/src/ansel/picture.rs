@@ -5,7 +5,7 @@ use ndarray::{s, Array3, ArrayView3, Axis};
 use crate::colour::{self, Matrix};
 use crate::stats;
 
-/// The landscape SBA analysis image.
+/// The landscape analysis image of the retired Python pipeline ([`analysis_image`]).
 pub const ANALYSIS_W: usize = 192;
 pub const ANALYSIS_H: usize = 128;
 
@@ -104,10 +104,42 @@ pub fn film_base_rpd(base: [f64; 3], negmat: &Matrix, lut: &[f32]) -> [i64; 3] {
     colour::rpd(px, negmat, lut, false).map(|v| (v as f64).round_ties_even() as i64)
 }
 
-/// A frame crop (raw 16-bit RGB) -> the SBA analysis image: landscape,
+/// A frame crop (raw 16-bit RGB) -> the retired Python pipeline's analysis image: landscape,
 /// area-averaged to ANALYSIS_H x ANALYSIS_W in raw space, then 12-bit RPD.
 pub fn analysis_image(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32]) -> Array3<i16> {
     analysis_image_sized(raw, negmat, lut, ANALYSIS_H, ANALYSIS_W)
+}
+
+/// Columns of TLB.dll's lo-res picture at every base (a scan line of 2000, 1500 or 1000 pixels).
+pub const LORES_COLS: usize = 250;
+
+/// A frame's strip crop (raw 16-bit RGB: rows along the film, as scanned) -> the picture TLB.dll hands PSI 3
+/// (`PIAnselAddScene`): its lo-res buffer, 250 columns and as many rows as the frame gives (375 for a full
+/// frame), the strip crop turned half round; then 12-bit RPD. Ansel lays its sample grid over the picture as
+/// it comes, so the turn is part of the result. (TLB.dll's `AnselOrientation` setting, 270 unless changed,
+/// keeps the buffer as it lies.) Area-averaged in raw space, centred; not before the frame's dust removal.
+pub fn lores_image(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32]) -> Array3<i16> {
+    let (rh, rw, _) = raw.dim();
+    let n = (rw / LORES_COLS).max(1);
+    let (h, w) = (rh / n, rw / n);
+    let (y0, x0) = ((rh - n * h) / 2, (rw - n * w) / 2);
+    let area = (n * n) as u64;
+    let mut small = Array3::<u16>::zeros((h, w, 3));
+    let mut sums = vec![[0u64; 3]; w];
+    for (i, mut out) in small.outer_iter_mut().enumerate() {
+        sums.fill([0; 3]);
+        let top = y0 + (h - 1 - i) * n;
+        for row in raw.slice(s![top..top + n, x0..x0 + n * w, ..]).outer_iter() {
+            for (x, px) in row.outer_iter().enumerate() {
+                let acc = &mut sums[w - 1 - x / n];
+                (0..3).for_each(|c| acc[c] += px[c] as u64);
+            }
+        }
+        for (mut o, s) in out.outer_iter_mut().zip(&sums) {
+            (0..3).for_each(|c| o[c] = (s[c] / area) as u16);
+        }
+    }
+    colour::rpd_image(small.view(), negmat, lut).mapv(|v| rint(v) as i16)
 }
 
 /// PSI 2.4 KCDFS thumbnail geometry: the OEM's lo-res rect is 250 x 375 (portrait; landscape here).
@@ -209,4 +241,51 @@ pub fn analysis_image_sized(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32], 
         }
     }
     colour::rpd_image(small.view(), negmat, lut).mapv(|v| rint(v) as i16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RPD = density: `1` on the diagonal.
+    fn identity() -> Matrix {
+        std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u8 as f32))
+    }
+
+    /// Each lo-res pixel is the mean of its block, half round from where the strip has it, at every base and
+    /// for a half frame.
+    #[test]
+    fn lores_is_the_strip_turned_half_round() {
+        let lut: Vec<f32> = (0..16384).map(|i| i as f32).collect();
+        for (rows, cols, n) in [(3000usize, 2000usize, 8usize), (2250, 1500, 6), (1500, 1000, 4), (1504, 2000, 8), (192, 128, 1)] {
+            let (h, w) = (rows / n, cols / n);
+            // the block's number, which the samples in it lie evenly about
+            let raw = Array3::from_shape_fn((rows, cols, 3), |(y, x, c)| {
+                let even = if (y + x) % 2 == 0 && n > 1 { 40 } else if n > 1 { -40 } else { 0 };
+                (300 + 4 * (100 + 5 * (y / n) + 3 * (x / n) + c) as i32 + even) as u16
+            });
+            let got = lores_image(raw.view(), &identity(), &lut);
+            assert_eq!(got.dim(), (h, w, 3));
+            for ((y, x, c), &v) in got.indexed_iter() {
+                assert_eq!(v as usize, 100 + 5 * (h - 1 - y) + 3 * (w - 1 - x) + c, "{rows} x {cols}: ({y}, {x}, {c})");
+            }
+            // the same from a view that is not contiguous
+            let mut wide = Array3::<u16>::zeros((rows, cols + 3, 3));
+            wide.slice_mut(s![.., 2..cols + 2, ..]).assign(&raw);
+            assert_eq!(lores_image(wide.slice(s![.., 2..cols + 2, ..]), &identity(), &lut), got);
+        }
+    }
+
+    /// It is what KCDFS gets too (PSI 2.4 turns our upright thumbnail a quarter back itself), by TLB.dll's
+    /// one lo-res picture.
+    #[test]
+    fn lores_is_the_kcdfs_thumbnail_a_quarter_round() {
+        let lut = colour::c41_lut();
+        let raw = Array3::from_shape_fn((3000, 2000, 3), |(y, x, c)| (300 + 4 * (200 + y / 8 * 7 + x / 8 * 11 + 90 * c)) as u16);
+        let lores = lores_image(raw.view(), &identity(), &lut);
+        let mut thumb = analysis_image_sized(raw.view(), &identity(), &lut, KCDFS_H, KCDFS_W);
+        thumb.swap_axes(0, 1);
+        thumb.invert_axis(Axis(0));
+        assert_eq!(lores, thumb);
+    }
 }

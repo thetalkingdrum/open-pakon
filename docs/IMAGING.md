@@ -645,9 +645,18 @@ Ours, input by input:
   ours uses the leader. A fogged leader (a roll loaded in daylight) measures
   dense and changes nothing; on a clear leader most frames move 1–5 RPD, a
   few up to ~35. The prescan keeps the value with the roll.
-- **Analysis image** (`analysis_image`): the frame rotated to landscape,
-  area-averaged in raw space to 192 × 128 (centred), then 12-bit RPD. The
-  OEM's analysis size is not traced.
+- **Analysis image** (`lores_image`): the OEM's lo-res picture, portrait,
+  250 columns by 375 rows for a full frame: whole blocks of 8 × 8 pixels
+  (6 × 6 at Base 8, 4 × 4 at Base 4) averaged in raw space, cut to whole
+  numbers, then 12-bit RPD. It is the strip turned half round, because
+  `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
+  forced at `0x10010e34`); it is the same buffer KCDFS gets. Averaging before
+  ICE and cutting the mean are inferred from the TLX roll (best fit), not
+  read from code. The balance depends on this direction, so a strip fed the
+  other way round gets a somewhat different balance
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). `analysis_image` (192 × 128
+  landscape) is what the retired Python pipeline used; only its reference
+  tests still call it.
 - **The roll.** The export balances the confirmed frames against the
   prescan's frames (the whole roll), as the OEM balances against the roll,
   not against the pictures picked. The preview strip gets the roll's mean
@@ -1797,7 +1806,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | Ansel analyses (SBA, FOS, SCP, flesh, CNA, DRA, ContrastAdjust) and KCDFS against the DLLs | bit-exact (`pakon-oem/tests/native.rs`) |
 | fallback `invert_c41` | bit-exact |
 | fallback `render_jpeg` | mean 0.43 codes (see above) |
-| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF bit-identical |
+| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF was bit-identical at the time of the port; the export has since moved to the OEM's flat field, LUT, analysis image and CMM, so `pakon-roll/tests/roll.rs` no longer describes it |
 
 Measured speed (Apple M4 Pro): decode of a whole 1.9 GB roll 2.0 s; OEM
 render 38 ms per Base 16 frame; our own ICE 0.7 s per frame; SBA roll stage
@@ -1833,10 +1842,10 @@ export worker rule".
 - **Dust in the calibration gate**: detect and repair it automatically (the
   bright-line interpolation, or the OEM's `CLEANING_REQUIRED` test), or
   refuse the calibration.
-- **SBA against OEM output**: no TLX reference scan of a strip we can
-  rescan yet (the SCP stage is not checked against it either); the OEM's
-  analysis image size, per-strip Ansel rolls, and the
-  positive mode are not modelled.
+- **SBA against OEM output**: compared with one TLX roll
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). The film base TLX hands the
+  balance is not reproduced (the fit wants about 40 RPD more than we
+  measure); per-strip Ansel rolls and the positive mode are not modelled.
 - **Ansel mode for B&W**: one `TLB.dll` path gives the balance mode word as
   1 for odd film types and 4 otherwise (so 4 for silver B&W and B&W C-41),
   another maps colour negative and both B&W types to 1/2/3 and positive to
