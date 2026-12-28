@@ -151,6 +151,24 @@ The analysis-image row was measured without a film base, the film-base row
 with the first three fixes in. The linear ratios are the median over 35
 frames that could be lined up between the two scans (correlation above 0.97).
 
+**Against upstream `main`** (`jorshhh/open-pakon` at `a18e6f5`, which has none
+of the native ports or the fixes above). Difference from TLX's TIFFs in 8-bit
+levels, falloff off on both sides, mean / median frame / worst frame:
+
+| Input | Upstream `main` | This branch |
+|---|---|---|
+| TLX's linear raws, frames 1A–36A | 7.92 / 7.49 / 25.78 | 1.77 / 1.10 / 10.66 |
+| TLX's linear raws, all 39 frames | 10.08 / 7.49 / 69.00 | 1.85 / 1.10 / 10.66 |
+| Our own scan, 8 × 8 averages | 9.74 / 8.69 / 26.75 (34 frames) | 8.77 / 7.41 / 28.26 (35 frames) |
+
+`main` finds no film base on our scan of this roll, so it ran without one;
+given 589/895/1132 by hand, frames 1A–36A come to 7.75 / 6.98 / 18.10. Its
+worst frames are on the leader (00A: 69, 0A: about 31). The gain on our own
+scan is small, at least partly because of the feed direction (below). `main`'s library
+functions were called from a small test program, not through the app. This is
+one roll on one scanner at Base 16, and it does not test framing, ICE or the
+default falloff.
+
 **Not reproduced yet**
 
 - **Film base, the rest.** A film base fitted to the TIFFs (R/G/B
