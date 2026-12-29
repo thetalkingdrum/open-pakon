@@ -421,6 +421,47 @@ shift, `1A..36A`:
   at IR current 1). The rescan does not, so `main` was given 20 black pixels, no
   `dark_shift` and Scan 1's dark table for it; that is an approximation.
 
+**Why the blue frames look different from TLX's** (2026-12-29). `12A..22A` are a
+blue roof under a blue sky, and the difference from TLX is easiest to see there.
+In the port it comes from each frame's shift (scene balance plus flesh), not from
+the scan or the colour stages. CIEDE2000 of the sky's mean colour and red's
+distance from TLX in 8-bit levels, means over the 11 frames, at TLX's crop:
+
+| Sky, `12A..22A` | Scan 1 | Scan 2 | Rescan |
+|---|---|---|---|
+| Port as it is | 0.43 / 3.0 | 0.67 / 4.7 | 0.55 / 4.1 |
+| Port's pixels, TLX's values (shift, SCP, film base) | **0.10** / 0.6 | **0.16** / 1.2 | **0.23** / 0.3 |
+| TLX's pixels, port's values | 0.45 / 3.4 | 0.70 / 5.4 | 0.58 / 4.0 |
+| Upstream `main` as it is | 1.35 / 9.6 | 1.60 / 11.2 | 1.49 / 11.3 |
+
+- The roof gives nearly the same figures as the sky. It varies by frame: `18A` is
+  the worst (1.1 to 1.7, red 10 to 14 too high on all three scans), then `14A`,
+  `19A` and, on Scan 2, `17A`.
+- **Flesh** switches differently from TLX on `14A`, `17A` and `18A`; TLX's flesh
+  shift alone brings `18A` to 0.2 to 0.4. On `19A` flesh is off in both and the
+  **balance** differs.
+- Both depend on the row the lo-res picture starts at, as on `27A`. Over 17 starts
+  (−8 to +8) TLX's own data misses the shift TLX used on the blue frames by 9.8
+  RPD (rms, mean over the starts), our scans by 9.5, 10.4 and 11.2.
+- **Why it shows in blue:** red is low there, on the steep part of the output
+  curve. +10 RPD on all three channels moves the sky by +4.7 / +2.5 / +1.7 levels
+  (R/G/B) and other frames by +2.3 / +2.2 / +2.2, so a change of brightness
+  becomes one of hue and saturation.
+- The colour path still gives TLX's TIFFs on these frames from its raws (more
+  than 99.99% of samples). Our linear pixels differ a little, most in the rescan's
+  blue (about +2% in the sky, cause not looked into), which costs 0.1 to 0.2.
+- **`main`** differs for other reasons: its shifts are up to 28 RPD from TLX's
+  even on TLX's own pixels, and it has no FUGC and uses the older 52³ LittleCMS
+  table. The port's code with `main`'s shifts and SCP, no FUGC and that table gives
+  `main`'s sky to within 0.01.
+- **The 8 × 8 score hides part of this:** it mixes in small misalignment and grain
+  and drops the sign. `22A` on the rescan and `14A` on Scan 1 both score about 5,
+  with the sky 0.3 and 1.3 off.
+- The code stays as it is. The median shift of the 17 starts would bring the blue
+  frames' error from 7.6 / 11.4 / 8.9 to 5.7 / 6.5 / 6.4 RPD (rms), but it is not
+  what TLX does and has only been calculated, not rendered.
+- One roll at Base 16; the sky and roof areas were outlined by hand.
+
 **Historical note on the earlier opposite-end scan** (before the same-end
 rescans): feeding from the opposite end gave `8.59` levels on 8 × 8 averages
 (`6.02` with thumbnails turned to TLX's direction, `5.19` with TLX's own
