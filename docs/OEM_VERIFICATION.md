@@ -313,8 +313,23 @@ roll on `17157`, from TLX's end, after a forced full calibration
 - **Film base & Digital ICE:** `644 / 933 / 1167` RPD (`+0 / −2 / −4`). ICE
   rebuilds `1.016%` against TLX's `1.176%`, but only `25.6%` F1 of it overlaps
   (±1 px), against `39.9%` and `43.9%` on Scans 1 and 2. The film sat 1 px (2 px
-  on `19A..22A`) to the side; allowing for that gives `27.5%`, so the shift is not
-  the main cause, which is open.
+  on `19A..22A`) to the side; allowing for that gives `27.5%`, so the shift is
+  not the main cause.
+- **The lower ICE overlap fits dust moving on the film**, not a fault in ICE. F1
+  between the repairs of each pair of scans (±1 px, mean of 18 frames, `1A`, `3A`
+  .. `35A`, each at its best whole-pixel shift):
+
+  | | Scan 1 | Scan 2 | Rescan |
+  |---|---|---|---|
+  | TLX | 44.8% | 44.9% | 29.0% |
+  | Scan 1 | | 48.3% | 37.5% |
+  | Scan 2 | | | **55.0%** |
+
+  The rescan agrees with Scan 2, the scan before it, better than any other pair
+  does, and less with each earlier one. Of the marks that TLX, Scan 1 and the
+  rescan share, 96% are in Scan 2 too; of those that TLX, Scan 1 and Scan 2
+  share, 66% are left in the rescan (±2 px). The dust itself was not observed, so
+  this is an inference. Upstream `main` gets the same overlap from the same raw.
 - **Framing:** all 36 pictures are found, on average `11.4` rows off (`4.9` and
   `4.5` on Scans 1 and 2), the worst `10A` at `65`; `5A`, `6A` and `10A` are the
   ones more than 23 off. `frame_grid` also adds a 37th frame on the clear film
@@ -377,7 +392,8 @@ shift, `1A..36A`:
   `1A..36A` as well or better: the `65` rows and the 37th frame above came from
   its framing code on our corrected ribbon, not from `main` as it is.
 - **Digital ICE:** the same in both, 43.2%, 44.5% and 25.6% F1 with TLX's repairs
-  (±1 px, counting the pixels each changed).
+  (±1 px, counting the pixels each changed, not shifted). For the rescan's lower
+  figure see above.
 - Scans 1 and 2 carry the calibration `main` makes (20 black pixels, the dark table
   at IR current 1). The rescan does not, so `main` was given 20 black pixels, no
   `dark_shift` and Scan 1's dark table for it; that is an approximation.
@@ -499,13 +515,13 @@ inside and outside the DLLs:
    differ from Windows TLX's by about as much as two scans of ours differ,
    framing, film base and Digital ICE included, on the two scans with the old dark
    table. One rescan confirms the full-IR dark table and its `min → 300` shift, and
-   its mean colour is as close, but its ICE overlap is worse; its framing was
-   too, until it was corrected against `TLB.dll`. Still open: why the ICE
-   overlap is worse, auto-framed pictures with the corrected framing, the
-   unexplained part of its `G` / `B` level, whether a second dark table for the
-   gain is worth having, per-strip Ansel roll splitting in strip mode, a second
-   scanner (`2233` base F-135), and Base 8/4 / default falloff / Premium
-   end-to-end checks.
+   its mean colour is as close. Its ICE overlap is lower, most likely because
+   dust moved on the film, and its framing was worse until it was corrected
+   against `TLB.dll`. Still open: how much the corrected framing changed the
+   auto-framed pictures, the unexplained part of its `G` / `B` level, whether a
+   second dark table for the gain is worth having, per-strip Ansel roll
+   splitting in strip mode, a second scanner (`2233` base F-135), and Base 8/4 /
+   default falloff / Premium end-to-end checks.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base
    F-135 E-6 slide roll rebuilt 9–21% in blown highlights; root cause is
