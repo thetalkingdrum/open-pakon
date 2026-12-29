@@ -462,6 +462,42 @@ distance from TLX in 8-bit levels, means over the 11 frames, at TLX's crop:
   what TLX does and has only been calculated, not rendered.
 - One roll at Base 16; the sky and roof areas were outlined by hand.
 
+**What drives the brightness differences** (2026-12-29). Upstream `main` is far off
+TLX's brightness on some frames and close on others, and thin (underexposed)
+negatives suffer most. Mean size of each frame's brightness difference (Rec. 709
+luma, 8-bit levels), at TLX's crop, over the three scans; the frames of `1A..36A`
+are grouped by TLX's mean density above the film base:
+
+| | 12 thinnest | 12 middle | 12 densest |
+|---|---|---|---|
+| Upstream `main` | 8.3 .. 8.7 | 3.4 .. 4.0 | 4.0 .. 5.1 |
+| Port | 1.6 .. 3.1 | 1.1 | 2.4 .. 3.2 |
+
+The thinnest are `1A..6A`, `11A` and `30A..34A`. To find the cause, TLX's own
+pixels went through the port's code with one of `main`'s parts at a time:
+
+| Part taken from `main` | `1A..36A` | 12 thinnest |
+|---|---|---|
+| Per-frame shift and SCP | 5.1 | 6.5 |
+| No FUGC | 4.4 | 7.0 |
+| Film base, less the offset of `main`'s pixels | 1.4 | 1.8 |
+| Older 52³ colour table | 0.4 | 0.4 |
+| Shift, SCP, no FUGC and old table together | 5.5 | 8.1 |
+
+- **The shift** (scene balance plus flesh, not separated here) decides which frames
+  go wrong and which way: its per-frame errors correlate 0.89 with those of `main`
+  on Scan 1. `3A` comes out too bright, `1A` and `5A` too dark.
+- **FUGC**, Kodak's under-exposure curve, pulls down the tones near the film base,
+  so without it every frame is too light and thin ones most: `30A` by 15.6 levels,
+  against 14.6 for `main` itself on Scan 1. The two causes add up or cancel, frame
+  by frame.
+- **Film base is a small part.** `main`'s own code on TLX's pixels is 5.5 levels off
+  with TLX's exact film base and 5.6 with its own. `main`'s base is 102 to 137 RPD
+  under TLX's, but its pixels are 67 to 86 lower too; the 1.4 is for the 33 to 51
+  that remain (50/39/35 on Scan 1). FUGC starts at the film base, so the port does
+  need a good one; its own is within 4 RPD of TLX's.
+- One roll at Base 16; thin and dense are relative to this roll.
+
 **Historical note on the earlier opposite-end scan** (before the same-end
 rescans): feeding from the opposite end gave `8.59` levels on 8 × 8 averages
 (`6.02` with thumbnails turned to TLX's direction, `5.19` with TLX's own
