@@ -208,6 +208,31 @@ and `3.42` with it off on both sides. Auto-framed on Scan 2 the shift comes on
 (−42) and the error is `5.5`, against `11.5` at TLX's crop. The code stays as it
 is; a mean over several starts would repeat better but is not what TLX does.
 
+**Why `5A` jumps on Scan 1, and `3A` on Scans 1 and 2** (2026-12-29). The same flesh
+limit, but on `5A` it hangs on almost no data. The histogram counts only the edges
+inside skin-like areas, and `5A` has 0 to 10 such pixels, depending on the start
+row (TLX's data and Scan 1). At TLX's crop Scan 1 has two, which puts the limit at 28: parts of the face,
+an elbow and a strip of brown window frame pass, 1.41% of the picture, for a shift
+of +120 RPD. TLX (start `−1`) has none, so nothing counts as skin and there is no
+shift. `3A` has enough skin at a limit near 36 (about 3%) and too little at 72
+(0.28%, TLX's own start). Starts and code as for `27A`:
+
+| Data | `5A`: starts of 17 with a shift | Shift when on, RPD | At TLX's crop | `3A`: starts of 17 with a shift | Shift when on, RPD | At TLX's crop |
+|---|---|---|---|---|---|---|
+| TLX's linear raws | 4 | +109 .. +128 | 0 (its start, `−1`) | 10 | +40 .. +98 | 0 (its start, `−1`) |
+| Scan 1 | 7 | +92 .. +126 | +120 | 13 | +86 .. +93 | +92 |
+| Scan 2 | 3 | +115 .. +125 | 0 | 17 | +31 .. +95 | +93 |
+| Rescan | 2 | +118 .. +126 | 0 | 9 | +27 .. +96 | 0 |
+
+- The shift is nearly all of the error. Scan 1 at TLX's crop, difference from TLX in 8-bit
+  levels (8 × 8 averages): `5A` 15.4 with flesh on and 1.3 with it off, `3A` 12.9
+  and 1.2. `5A` averages 66 levels with the shift, against 50 in TLX.
+- Auto-framed on Scan 1 `5A` gets no shift and is 2.3 levels off. `3A` still gets
+  one (12.9).
+- TLX's own data flips on both frames, so this too is the OEM method and not a
+  fault in the port. Flesh stays on: without it `10A` goes from 2.4 levels off to
+  22.0, `9A` from 2.0 to 16.3 and `30A` from 1.5 to 17.3 on the same scan.
+
 **Against upstream `main`** (`jorshhh/open-pakon` at `a18e6f5`, which has none
 of the native ports or the fixes above). Difference from TLX's TIFFs in 8-bit
 levels, falloff off on both sides, mean / median frame / worst frame:
