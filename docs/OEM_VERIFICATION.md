@@ -205,7 +205,8 @@ default falloff.
 
 **Same-end rescans agree with TLX to about scan-to-scan level** (2026-12-29).
 Both were made and evaluated with the old dark table (IR current 1, no
-`min → 300` shift), so they do not test the change to it described below. The earlier
+`min → 300` shift), so they do not test the change to it described below; the
+rescan that does follows the table. The earlier
 `open-pakon` scan above was fed from the opposite end than TLX (which flipped
 Ansel's lo-res orientation relative to the strip and mirrored film-in-gate
 shading, leaving `8.59` levels on 8 × 8 averages and a `222`-count red tilt on
@@ -240,10 +241,8 @@ scans (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
   calibrated IR current and duty and records its `min → 300` shift, as
   `FN_bCalibrateFixedPatternIrLag` does. The shift is needed: the old ramp
   averaged about `+12` over the line and hid an offset. In dark blocks `G` reads
-  `−12.2` / `−12.3` (Scan 1 / 2) at column `0`, so without the ramp and the
-  shift its mean would fall from `+0.33` to about `−12`; the shift gives back
-  about `7` [INF]. The rest is not explained, and a rescan has to confirm all of
-  this.
+  `−12.2` / `−12.3` (Scan 1 / 2) at column `0`. The rescan below confirms
+  both: the ramp is gone, and without the shift dark `G` reads about `−11`.
 - **Film base & Digital ICE:** `picture::strip_film_base` gives
   `644 / 935 / 1174` (`+0 / +0 / +3` RPD) on Scan 1 and `642 / 935 / 1172`
   (`−2 / +0 / +1` RPD) on Scan 2 against TLX's `644 / 935 / 1171`. Digital ICE
@@ -284,6 +283,57 @@ scans (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
   Block-aligned runs do so for Scan 2 with flesh off (`1.48` against `2.02`);
   the others are slightly further off (`2.06` against `2.02` with flesh off,
   `2.69` and `2.45` against `2.36` with it on).
+
+**Rescan with the full-IR dark table** (2026-12-29). One new scan of the same
+roll on `17157`, from TLX's end, after a forced full calibration
+(`native-complete` `d16198c`, Base 16, IR on). Differences are ours − TLX in
+14-bit counts, on `1A..36A` unless noted:
+
+- **Dark table:** its IR row averages `36,313` (`~4,700` before), and R/G/B climb
+  `+110.5 / +105.7 / +102.1` raw counts from the first 100 columns to the last
+  100. `dark_shift` is `31.6 / 53.4 / 27.0` raw. That is more than the old table
+  gave, because the IR light lifts every column: the shielded pixels read
+  `309 / 330 / 302`, and column `0` about 25 more.
+- **The ramp is gone:** last 200 columns minus first 200, over 12 frames,
+  `+1.3 / +2.0 / −2.1` (`+23 / +25 / +21` before). In dark blocks (`<1500`) it is
+  `+2.2 / −1.8 / −2.3`, in bright ones (`>=3000`) `+1.4 / +5.2 / −0.5`.
+- **The shift is needed:** blocks below 250 read `+3.1 / +4.1 / +6.4` with it and
+  `−5.3 / −11.0 / −1.6` without it.
+- **The level is further off than before:** the mean difference is
+  `+8.2 / +17.2 / +24.9`, against `+3.7 / +0.3 / −9.8` and `+12.6 / +0.3 / −0.6`
+  on Scans 1 and 2. A line fit over 12 frames puts `G` 0.27% and `B` 0.39%
+  high (`R` 0.00%), on top of an offset. The single dark table should cause about
+  0.14% in each channel ([IMAGING.md](IMAGING.md)); the rest is not
+  explained. The roll balance takes most of it out of the pictures.
+- **One dark table or two is not settled by this scan.** The single table should
+  make our gain grow by about 0.2% along the CCD. Fitted frame by frame, the gain
+  changes by `+0.37 ± 0.08 / +0.12 ± 0.07 / −0.26 ± 0.12` %: the channels differ
+  from each other by more than the effect.
+- **Film base & Digital ICE:** `644 / 933 / 1167` RPD (`+0 / −2 / −4`). ICE
+  rebuilds `1.016%` against TLX's `1.176%`, but only `25.6%` F1 of it overlaps
+  (±1 px), against `39.9%` and `43.9%` on Scans 1 and 2. The film sat 1 px (2 px
+  on `19A..22A`) to the side; allowing for that gives `27.5%`, so the shift is not
+  the main cause, which is open.
+- **Framing:** all 36 pictures are found, on average `11.4` rows off (`4.9` and
+  `4.5` on Scans 1 and 2), the worst `10A` at `65`; `5A`, `6A` and `10A` are the
+  ones more than 23 off. `frame_grid` also adds a 37th frame on the clear film
+  after `36A`, which the two earlier scans do not have.
+- **Pictures** (same settings and measures as the table above, 36 frames):
+
+| Mode, rescan vs TLX | Flesh | 8 × 8 aligned MAE | 8 × 8 unaligned MAE | Frame mean-colour err |
+|---|---|---|---|---|
+| Block-aligned (`−1` phase) | ON | **3.48** / 3.08 / 10.63 (`27A`) | 3.45 / 3.00 / 10.81 (`27A`) | **1.83** / 1.07 / 10.35 (`27A`) |
+| Block-aligned (`−1` phase) | OFF | **2.79** / 2.60 / 4.81 (`21A`) | 2.75 / 2.58 / 4.83 (`21A`) | **0.92** / 0.69 / 3.50 (`19A`) |
+| Native auto-framed | ON | **4.40** / 4.05 / 14.98 (`10A`) | 6.47 / 5.35 / 19.08 (`10A`) | **2.05** / 1.66 / 6.15 (`27A`) |
+| Native auto-framed | OFF | **4.20** / 3.71 / 14.54 (`10A`) | 6.42 / 5.38 / 17.97 (`10A`) | **1.85** / 1.51 / 3.80 (`34A`) |
+
+  With flesh off the mean colour is as close as on Scans 1 and 2 (`1.07`,
+  `0.99`). The 8 × 8 figures are worse than theirs (`2.06`, `1.48`); taking out
+  the sideways shift brings `2.79` down to `2.38`, so it explains only part. The
+  auto-framed rows include the framing errors, and the extra blank frame took
+  part in the roll balance. `3A`'s flesh shift falls to `+52` (`+88` / `+90`
+  before, TLX `0`), and its mean colour is `0.08` levels off with flesh off.
+  `4A`, `11A`, `17A` and `27A` also differ from TLX by 15 or more.
 
 **Historical note on the earlier opposite-end scan** (before the same-end
 rescans): feeding from the opposite end gave `8.59` levels on 8 × 8 averages
@@ -397,12 +447,14 @@ Every stage our colour-negative export uses is checked against the DLLs,
 except the approximate saturation/tone delta. These gaps remain, both
 inside and outside the DLLs:
 
-1. **The new dark table, additional hardware modes & per-strip Ansel splitting.**
+1. **Level, framing and ICE on the rescan, additional hardware modes & per-strip Ansel splitting.**
    On F-135+ (`17157`), Base 16 C-41 (falloff off, PSI 3 Standard), our pictures
    differ from Windows TLX's by about as much as two scans of ours differ,
-   framing, film base and Digital ICE included, but with the old dark table.
-   Still open: a fresh rescan with the full-IR dark table and its `min → 300`
-   shift, per-strip Ansel roll
+   framing, film base and Digital ICE included, on the two scans with the old dark
+   table. One rescan confirms the full-IR dark table and its `min → 300` shift, and
+   its mean colour is as close, but its framing and ICE overlap are worse. Still
+   open: why, the unexplained part of its `G` / `B` level, whether a second dark
+   table for the gain is worth having, per-strip Ansel roll
    splitting in strip mode, a second scanner (`2233` base F-135), and Base 8/4 /
    default falloff / Premium end-to-end checks.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
