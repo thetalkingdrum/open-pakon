@@ -183,7 +183,7 @@ check, for 16383, which its input never reaches (see Scene `dmin` below).
 
 ```
 gain[c] = min(64000 / ((bright[c] − dark[c]) − drift), 0x3FFFF / 65536) × slide_scale[c]
-out     = clip(300 + (raw − dark[c] − (smear[c] × level >> 16)) × gain[c], 0, 65535), rounded
+out     = clip(300 + (raw − (dark[c] − dark_shift) − (smear[c] × level >> 16)) × gain[c], 0, 65535), rounded
 drift   = mean(bright[0:black_px]) − mean(dark[0:black_px])
 ```
 
@@ -202,11 +202,22 @@ so that its lowest column reads 300 (`FN_bCalibrateFixedPatternIrLag`, PSI 3
 `0x1001fb80`, PSI 2.4 `0x1001f4a0`). Earlier builds recorded the dark table at
 IR current 1 and half duty (IR ~4,700 vs ~37,000 at scan on `17157`), which left
 an additive `+23 / +25 / +21` (of 16383, ~96 raw) linear IR-lag ramp from
-column `0` to `1999` against TLX. `calib.rs` now captures the IR-on dark table
-at the calibrated IR current and duty, while **intentionally skipping** the
-`min → 300` shift: on `17157`, `G`'s AFE dark offset settles at `328` (within
-`300 ± 32`), so shifting `min → 300` would artificially raise `G` by ~7 counts
-in 14-bit and lift true black.
+column `0` to `1999` against TLX. Since 2026-12-29 `calib.rs` captures the IR-on
+dark table at the calibrated IR current and duty and records the DLL's shift
+beside it as `dark_shift` (lowest scan column − 300, R/G/B); `flat.rs` takes it
+off the table it subtracts. On `17157` it is worth about +1.5 / +7 / 0 of 16383,
+as `G`'s A/D dark offset settles at 328 (within `300 ± 32`). TLX's raws contain
+this lift: without it, dark blocks of both same-end scans read 12 below TLX in
+`G` at column `0`. No scan has been made with the new table yet. Files without
+`dark_shift` (older, or IR off) are read as before. A saved calibration under an
+hour old keeps its old dark table, so force a full calibration after updating.
+
+**Not the DLL's: one dark table instead of two.** `TLB.dll` works out the gain
+and the smear (`0x1001f550`) from a dark table taken before the LEDs are set
+(`bCalibrateFixedPatternDark`, `0x1001e4a0`); the IR-lag table is taken last and
+only subtracted. We use the IR-lag table, unshifted, for all three. On `17157`
+that should raise the gain by up to about 0.18% at the last column, some 8 of
+16383 on clear film [INF].
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
@@ -214,8 +225,8 @@ in 14-bit and lift true black.
   (`pakon-scan/src/calib.rs`, `flat_json`). Fields: `line_px`, `px0`,
   `black_px` (6, or 3 dual-tap at Base 4, as in `CalibrateLEDs`), per-channel
   `dark` and
-  `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`,
-  `row_samples`, `ir_lane`. The decoder prefers the raw's own file, else
+  `bright` tables (R, G, B, IR), `dark_shift` (with an IR lane), `film`,
+  `duties`, `scan_duties`, `row_samples`, `ir_lane`. The decoder prefers the raw's own file, else
   an archive file that covers the scan width (`find_flat_field`).
   `PAKON_FLAT=0` turns it off.
 - **Black pixels.** Only the first 6 pixels (3 dual-tap) are dark; the light
@@ -235,8 +246,8 @@ in 14-bit and lift true black.
   reads 0.92–1.03 across the line.
 - **Dark tables with IR on** are taken with the IR LED lit at its calibrated
   current and duty (so the dark table captures the full cross-CCD IR lag,
-  which climbs ~100 raw counts from column 0 to 1999 on F-135+ `17157`, and
-  calibration aligns its reads on the IR block). With IR off the dark tables
+  which should climb ~110 raw counts from column 0 to 1999 on F-135+ `17157`
+  [INF], and calibration aligns its reads on the IR block). With IR off the dark tables
   are true dark.
 - **Slides.** A slide scan runs its LEDs brighter than the calibration (see
   the slide path), so `load_flat_field` scales each channel's gain by
