@@ -196,13 +196,17 @@ the first columns, 2.1 / 0.3 / 0.0 in the middle and nothing at the last. On a
 slide it is divided by `slide_scale`, as the level it is a share of is that
 much lower [INF]. The live preview during a scan leaves it out.
 
-Not the DLL's yet: **the dark table's level.** With an IR lane `TLB.dll` records
-the dark table with the IR LED at its calibrated current and duty and then
-shifts each channel so that its lowest column reads 300
-(`FN_bCalibrateFixedPatternIrLag`, PSI 3 `0x1001fb80`, PSI 2.4 `0x1001f4a0`). We
-record it with the IR LED at current 1 and half duty, and do not shift. On
-the 17157 roll the shift would move our levels by about +1 / +7 / 0 (R/G/B, of
-16383). What the weaker IR light does is not measured.
+**The dark table's IR lag.** With an IR lane `TLB.dll` records the dark table
+with the IR LED at its calibrated current and duty and then shifts each channel
+so that its lowest column reads 300 (`FN_bCalibrateFixedPatternIrLag`, PSI 3
+`0x1001fb80`, PSI 2.4 `0x1001f4a0`). Earlier builds recorded the dark table at
+IR current 1 and half duty (IR ~4,700 vs ~37,000 at scan on `17157`), which left
+an additive `+23 / +25 / +21` (of 16383, ~96 raw) linear IR-lag ramp from
+column `0` to `1999` against TLX. `calib.rs` now captures the IR-on dark table
+at the calibrated IR current and duty, while **intentionally skipping** the
+`min → 300` shift: on `17157`, `G`'s AFE dark offset settles at `328` (within
+`300 ± 32`), so shifting `min → 300` would artificially raise `G` by ~7 counts
+in 14-bit and lift true black.
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
@@ -229,9 +233,11 @@ the 17157 roll the shift would move our levels by about +1 / +7 / 0 (R/G/B, of
   3054 (0.23 at column 0, 0.53 at 10, 0.78 at 40), the same on every roll,
   which shows as a bright band along one long edge. With it, clear film
   reads 0.92–1.03 across the line.
-- **Dark tables with IR on** are taken with the IR LED lit (calibration
-  aligns its reads on the IR block); the IR LED adds 13–17 counts to the RGB
-  dark table. With IR off the dark tables are true dark.
+- **Dark tables with IR on** are taken with the IR LED lit at its calibrated
+  current and duty (so the dark table captures the full cross-CCD IR lag,
+  which climbs ~100 raw counts from column 0 to 1999 on F-135+ `17157`, and
+  calibration aligns its reads on the IR block). With IR off the dark tables
+  are true dark.
 - **Slides.** A slide scan runs its LEDs brighter than the calibration (see
   the slide path), so `load_flat_field` scales each channel's gain by
   calibration duty / scan duty (`duties` / `scan_duties`) when `film` is
@@ -688,10 +694,12 @@ Ours, input by input:
   `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
   forced at `0x10010e34`); it is the same buffer KCDFS gets.
   `TLB.dll` makes it line by line during the scan (`0x100246d0`), so before
-  ICE. Its blocks count from the strip's first line, ours from the frame's. In
-  TLX's own export of one roll every one of 39 frames starts one row into a
-  block, so its lo-res picture begins one row before the frame
-  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)); why is not traced. The balance
+  ICE. Its blocks count from the scan's start without resetting when
+  `DetectFilm_G` fires (PSI 3 `0x1002f8ab` / `0x100303bc` / `0x100258dc` /
+  `0x10025a64`), so every frame on a TLX strip shares one arbitrary per-scan
+  phase in `−6..+1` (it happened to be `−1` on the `17157` roll;
+  [OEM_VERIFICATION.md](OEM_VERIFICATION.md)). Ours starts at offset `0` per
+  frame. The balance
   is sensitive to this: a start a few rows off moves the result by 1.4–3
   levels on average. The balance depends on the direction, so a strip fed the other way round gets a somewhat different balance
   ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). `analysis_image` (192 × 128

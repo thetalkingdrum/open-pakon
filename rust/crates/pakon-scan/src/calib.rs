@@ -88,6 +88,18 @@ fn leds(cur: [u32; 4]) -> LedValues {
     LedValues { r: cur[0] as u8, g: cur[1] as u8, b: cur[2] as u8, ir: cur[3] as u8 }
 }
 
+/// LED currents and duties for the fixed-pattern dark table: RGB off, and
+/// with an IR lane the IR LED at its calibrated current and duty (matching
+/// TLB.dll's `FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`, without its
+/// `min -> 300` shift) so the dark table captures the full cross-CCD IR lag.
+fn dark_table_leds(ir: bool, cur: [u32; 4], duty: [u16; 4]) -> (LedValues, [u16; 4]) {
+    if ir {
+        (LedValues { r: 0, g: 0, b: 0, ir: cur[3] as u8 }, [0, 0, 0, duty[3]])
+    } else {
+        (LedValues { r: 0, g: 0, b: 0, ir: 0 }, [0; 4])
+    }
+}
+
 fn run(link: &mut dyn Link, seq: &Seq, t: Duration) -> Result<(), ScanError> {
     cmd::run_seq(link, seq, t)
 }
@@ -412,13 +424,15 @@ fn light_cal_inner(link: &mut dyn Link, s: &Session, t: Duration, film: Film, wi
         return Err(ScanError::Proto("duties did not converge".into()));
     }
 
-    // 4. Fixed-pattern tables: dark (RGB LEDs off, the IR LED on for the
-    // alignment), then bright at the calibrated values, which also leaves
-    // the LEDs where the scan start expects them.
+    // 4. Fixed-pattern tables: dark (RGB LEDs off; with an IR lane, the IR
+    // LED at its calibrated current and duty to capture the full cross-CCD IR
+    // lag), then bright at the calibrated values, which also leaves the LEDs
+    // where the scan start expects them.
     if with_tables {
         let line_px = res.line_px;
+        let (dark_tbl_cur, dark_tbl_duty) = dark_table_leds(ir, curv, duty);
         let mut seq = Seq::new();
-        setup::leds(&mut seq, st, dark_en, ir_only, dark_duty, period).map_err(bad)?;
+        setup::leds(&mut seq, st, dark_en, dark_tbl_cur, dark_tbl_duty, period).map_err(bad)?;
         run(link, &seq, t)?;
         sleep(200);
         let (dark, ld) = capture_columns(link, st, ir, t, line_px, res.edge_px(), out).inspect_err(|_| out("light-cal: dark table capture failed"))?;
@@ -634,5 +648,15 @@ mod tests {
         let s = iso_now();
         assert_eq!(s.len(), 20);
         assert!(s.ends_with('Z') && s.as_bytes()[10] == b'T');
+    }
+
+    #[test]
+    fn dark_table_uses_calibrated_ir() {
+        let (c, d) = dark_table_leds(true, [4, 15, 9, 4], [380, 235, 82, 547]);
+        assert_eq!((c.r, c.g, c.b, c.ir), (0, 0, 0, 4));
+        assert_eq!(d, [0, 0, 0, 547]);
+        let (c, d) = dark_table_leds(false, [4, 15, 9, 4], [380, 235, 82, 547]);
+        assert_eq!((c.r, c.g, c.b, c.ir), (0, 0, 0, 0));
+        assert_eq!(d, [0, 0, 0, 0]);
     }
 }
