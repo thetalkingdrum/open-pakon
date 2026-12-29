@@ -289,7 +289,10 @@ R, G, B. The defaults are registry values, not in the install.
 ### The OEM picture grid [C]
 
 `frame_grid` (`framing.rs`) ports `TLB.dll` `FN_iFramePictures`
-(`0x100079c0`) and its helpers. Geometry is fixed per resolution
+(`0x100079c0`) and its helpers (PSI 3, 3.1.0.28). The constant
+`framing::METHOD` chooses how film is told from the gaps: `Method::Tlb`, as
+the DLL (the default, steps 1–3 below), or `Method::Steady`, ours (below).
+Both place the pictures with step 4. Geometry is fixed per resolution
 (`FUN_10011a60`):
 
 | Resolution | Block (lines) | Picture (lines) | Pitch (lines) | Width (px) |
@@ -301,8 +304,11 @@ R, G, B. The defaults are registry values, not in the install.
 Every picture is 375 blocks and the pitch ~400 blocks at every base. A width
 with no OEM entry takes the nearest resolution's geometry.
 
-1. **Profile** (`FUN_10006870`): one value per block, the 8-bit mean
-   (R+G+B)/3 of the block's first line, inverted (`255 − v`) for every film
+1. **Profile** (`FUN_100246d0`, `0x10025877`..`0x10025a9d`, then
+   `FUN_10006870`): one value per block. Each line's mean above black (the 300
+   the flat field leaves in is taken off) is summed over every line of the
+   block, and each channel is cut to 8 bits: `sum / (lines × 256)`, rounded
+   down. Then (R+G+B)/3, rounded down, and inverted (`255 − v`) for every film
    type except positive (type 2). The gap (clear base on a negative, black
    film on a slide) is low, the picture high.
 2. **Threshold** (`FUN_10005d20`, mode 0): a 256-bin histogram of the
@@ -311,29 +317,81 @@ with no OEM entry takes the nearest resolution's geometry.
    while bin ≥ peak/20; `hi` = walk up (≤ 50 bins) while bin ≥ peak/10. If
    `(peak − lo) × 4 < hi − peak`, the threshold is the first bin above the
    peak below peak/2; else `hi + (hi − peak)/2`. Ones = profile > threshold.
-3. **Sweep** (`FN_iFramePicturesSub`, `0x100072c0`): move the threshold +2,
-   then −2, while the count of runs with 95% < length < 115% of a picture
-   does not drop; keep the best.
+   If this finds fewer than two runs, mode −1 takes over: the level that 2% of
+   the blocks lie at or below.
+3. **Sweep** (`FN_iFramePicturesSub`, `0x100072c0`; counts in `0x10006140`):
+   from that threshold, +2 steps while some runs are longer than a picture
+   (up to 250), then from the start again −2 steps while some are shorter
+   (down to 25). Each direction stops when the number of runs with 95% <
+   length < 115% of a picture drops; the threshold with the most is kept.
 4. **Placement** (`FN_iFramingFindPictures`, `0x10006e70`; slot = start × 2 /
-   pitch, first placed wins):
-   - `LookForNicePictures`: a run of 95–115% of a picture gives a start at
-     `run start + (run length − picture) / 3`; a run of 95–115% of
+   pitch, a later picture replaces the one in its slot):
+   - `LookForNicePictures` (`0x10006930`): a run of 95–115% of a picture gives
+     a start at `run start + (run length − picture) / 3`; a run of 95–115% of
      picture + pitch (a lost gap) gives two pictures, at `run start + (len −
-     pitch − picture) / 3` and `run start + pitch`.
-   - `LookInBetweenEnds`: between two found pictures, `n − 1` evenly spaced
-     ones, `n = span / pitch` (minus 1 if the remainder is under pitch/4).
-   - `LookAtEnd` / `LookAtBeginning`: step one pitch outward;
-     `FN_iFramingEstimatePlacement` slides a picture-long window over a
-     `(pitch − picture)`-wide range and keeps the offset with the most ones
-     (ties: nearest the centre); stop when no film is left (fewer ones than
-     half a picture).
+     pitch − picture) / 3` and `run start + pitch`. No start is before block 1.
+   - `LookInBetweenEnds` (`0x100063d0`): between two found pictures, `n − 1`
+     ones `span / n` blocks apart (rounded down), `n = span / pitch` (minus 1
+     if the remainder is under pitch/4).
+   - `LookAtEnd` (`0x10006ae0`) / `LookAtBeginning` (`0x10006ca0`): step one
+     pitch outward while there is film; `FN_iFramingEstimatePlacement` slides
+     a picture-long window over a `(pitch − picture)`-wide range and keeps the
+     offset with the most ones (ties: nearest the centre). Film
+     (`0x10006630`) means that the nearest run that way begins within 20 gaps;
+     how much of the picture it fills does not matter. When less than a pitch
+     is left, one more picture goes next to the last one, if it fits.
    - Nothing found: `FramingBlindlyPlacePictures`, a pitch grid from
      `(pitch − picture) / 2`.
 5. **Crop**: rows `start … start + picture − 1`, columns `0 … width − 1`. The
    crop is anchored at the detected picture start and spans the full sensor
    width; it is never centred between gaps.
 
-Framing runs on the whole ribbon; nothing is trimmed first.
+Framing runs on the whole ribbon, or on each strip on its own in strip mode
+(`strips::frame_strips`); nothing is trimmed first. One of the DLL's two
+callers leaves out about an inch of film at each end; TLX did not on the roll
+we compared, where it placed the leader picture `XA` in that inch.
+
+Run on the same 6,585 profiles (three real scans at 65 brightness levels and
+in three formats, and 6,000 made up), our port and `TLB.dll`'s own code
+(`0x100072c0`, emulated) place the same pictures on all 492 real ones where
+the DLL finds any, and on 5,429 of 5,431 made-up ones. Ours differs on
+purpose in two ways: a picture that the strip's end cuts off is left out (the
+DLL places it), and the DLL counts one block too many in a run that starts on
+the strip's first block, which can move that picture by a block.
+
+### `Method::Steady`: ours, not the DLL's
+
+The DLL's whole 8-bit steps and single threshold are fragile when the clear
+film lies next to a step: the threshold can land on the clear film's own
+level, or miss a picture's thin edge, and a change of a fraction of a step in
+the scan's level decides which. `Steady` keeps the DLL's block means and
+placement and replaces steps 1–3:
+
+- the block value is not rounded;
+- film is what lies more than 1.75 steps above the gap level near it, which is
+  the level that 2% of the blocks within 1.5 pitches either way lie at or
+  below (every 25 blocks, linear between them);
+- on negatives, open light (value under 8) is never film and, with 8 blocks on
+  each side, is left out of the gap level.
+
+A change in the level of the whole scan cannot move a picture. The 1.75 was
+chosen on the three scans below, where 1.25 to 2.5 do about as well; all three
+are of one roll. Slides, half frames and other rolls are only covered by
+made-up strips.
+
+Against TLX's own picture starts on serial 17157's test roll (Base 16 colour
+negative, `1A..36A`; mean / worst distance in rows of 3000; Scans 1, 2 and the
+rescan of [OEM_VERIFICATION.md](OEM_VERIFICATION.md)):
+
+| | Scan 1 | Scan 2 | Rescan | Leader pictures found | Blank frames |
+|---|---|---|---|---|---|
+| Before (one line per block) | 4.7 / 12 | 4.5 / 14 | 11.4 / 65 | 0 of 3 | 1, on the rescan |
+| `Tlb` (default) | 8.4 / 73 (`6A`) | 5.6 / 22 | 5.5 / 20 | 3 of 3 | none |
+| `Steady` | 6.7 / 18 | 5.9 / 14 | 5.7 / 20 | 3 of 3 | none |
+
+With the scan's level moved by up to ±2 steps (65 levels), `Tlb` puts some
+picture more than 23 rows off at 33, 16 and 8 of them, and adds a blank frame
+at 0, 8 and 4.
 
 ### Formats
 
@@ -348,7 +406,9 @@ The Format scales picture length and pitch (`framing::Format`):
 ### Measured [C]
 
 - On five real rolls (full frame, half frame, slide) the whole-ribbon
-  framing found every frame the operator confirmed, within ~10–30 rows.
+  framing found every frame the operator confirmed, within ~10–30 rows. This
+  was the earlier version, which read one line per block and did not split the
+  channels.
 - A 5-frame Base 16 colour-negative strip: 5 "nice" pictures, starts
   3176–3296 rows apart, every crop between the gaps.
 - Measured frame pitch on real film runs 1.07–1.29% shorter than the OEM
@@ -368,8 +428,8 @@ fw)`, each box with its own format's length.
 - DX-checked framing: with DX enabled, `FUN_10006310` accepts a picture only
   when one DX frame mark falls in its first quarter and the next in its last
   quarter.
-- Strip mode: the OEM frames each cut strip separately and numbers pictures
-  through the roll; ours frames the whole ribbon.
+- Strip mode: the OEM's numbering of the pictures through the roll has not been
+  compared with ours. Each cut strip is framed on its own, as there.
 
 ## Colour: the OEM F-135 path
 

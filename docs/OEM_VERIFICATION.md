@@ -253,7 +253,8 @@ scans (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
 - **Framing (`framing.rs`):** On both same-end scans, `frame_grid` placed all
   36 picture frames (`1A..36A`, skipping the 3 leader frames `XA, 00A, 0A`)
   within `4.9` rows mean absolute error (max `13`) on Scan 1 and `4.5` rows
-  (max `15`) on Scan 2.
+  (max `15`) on Scan 2. That was the framing before it was corrected against
+  `TLB.dll`; see the rescan below.
 - **End-to-end sRGB pictures (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, `eval_u8`,
   mean / median / worst frame in 8-bit levels):**
 
@@ -317,7 +318,13 @@ roll on `17157`, from TLX's end, after a forced full calibration
 - **Framing:** all 36 pictures are found, on average `11.4` rows off (`4.9` and
   `4.5` on Scans 1 and 2), the worst `10A` at `65`; `5A`, `6A` and `10A` are the
   ones more than 23 off. `frame_grid` also adds a 37th frame on the clear film
-  after `36A`, which the two earlier scans do not have.
+  after `36A`, which the two earlier scans do not have. The cause: it read one
+  line of each block where `TLB.dll` averages all of them, and rounded
+  differently, so its threshold landed on the clear film's own level. Corrected,
+  it is `5.5` rows off (worst `20`), without the blank frame and with the three
+  leader pictures, but `6A` on Scan 1 goes to `73`. `framing::METHOD` can choose a
+  steadier one of ours: worst `18` / `14` / `20` ([IMAGING.md](IMAGING.md),
+  Framing). The picture figures below are from before the correction.
 - **Pictures** (same settings and measures as the table above, 36 frames):
 
 | Mode, rescan vs TLX | Flesh | 8 × 8 aligned MAE | 8 × 8 unaligned MAE | Frame mean-colour err |
@@ -452,11 +459,13 @@ inside and outside the DLLs:
    differ from Windows TLX's by about as much as two scans of ours differ,
    framing, film base and Digital ICE included, on the two scans with the old dark
    table. One rescan confirms the full-IR dark table and its `min → 300` shift, and
-   its mean colour is as close, but its framing and ICE overlap are worse. Still
-   open: why, the unexplained part of its `G` / `B` level, whether a second dark
-   table for the gain is worth having, per-strip Ansel roll
-   splitting in strip mode, a second scanner (`2233` base F-135), and Base 8/4 /
-   default falloff / Premium end-to-end checks.
+   its mean colour is as close, but its ICE overlap is worse; its framing was
+   too, until it was corrected against `TLB.dll`. Still open: why the ICE
+   overlap is worse, auto-framed pictures with the corrected framing, the
+   unexplained part of its `G` / `B` level, whether a second dark table for the
+   gain is worth having, per-strip Ansel roll splitting in strip mode, a second
+   scanner (`2233` base F-135), and Base 8/4 / default falloff / Premium
+   end-to-end checks.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base
    F-135 E-6 slide roll rebuilt 9–21% in blown highlights; root cause is
