@@ -418,7 +418,9 @@ This implementation uses 0.12 / 0.12 / 0.12 / 0.08 for slide instead of the
 
 With an IR lane the dark table is then recorded again with only the IR LED on,
 at its calibrated current and duty, and each channel shifted so that its lowest
-column reads 300 (`FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`). We do neither.
+column reads 300 (`FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`). We record
+the fixed-pattern dark table at the calibrated IR current and duty, and
+intentionally skip the `min → 300` shift ([IMAGING.md](IMAGING.md)).
 
 **Cleaning check** (`FN_bCalibrateAfter` `0x1001dd80`, when enabled): on the
 open-gate table, skip 20 columns at each edge, slide a window and flag
@@ -432,9 +434,11 @@ gate). Defaults are registry values, not in the install.
 these differences, all verified on serial 3054 (F-135, Base 16 / 8 / 4, IR
 on and off):
 
-- IR on: the dark steps run with the IR LED alone (current 1, half duty, LOW
-  `0x80` = `0x02`), so the RGB dark tables include the IR LED's 13–17
-  counts; IR off: every LED off, as the OEM.
+- IR on: dark-offset convergence (step 1) runs with the IR LED alone (current 1,
+  half duty, LOW `0x80` = `0x02`) so reads can align on the IR block; after
+  duty refine, the fixed-pattern dark table (step 4) runs with the IR LED alone
+  at its calibrated current and duty so the RGB dark tables capture the full
+  cross-CCD IR lag. IR off: every LED off, as the OEM.
 - The line width is the register window at Base 16 and 4, and measured at
   Base 8 (from the marker spacing, or the variance of the mean line), inside
   the first dark read so the FIFO never stalls.

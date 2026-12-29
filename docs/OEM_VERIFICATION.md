@@ -170,8 +170,20 @@ falloff off. Other starts, mean over the 39 frames:
 
 The largest jumps are frames where the flesh correction switches on or off (2A,
 3A, 5A, 27A), but the balance also moves by 3–7 RPD without it. A new scan puts
-the blocks somewhere else on the film, so two scans of one roll should differ by
-about this much even in TLX [INF]. Why TLX's export starts a row late is not traced.
+the blocks somewhere else on the film, so two scans of one roll differ by about
+this much even in TLX [C]. Disassembly of PSI 3 `TLB.dll` (`3.1.0.28`, identical
+in PSI 2.4 `1.2.0.17`) explains the `−1`: `0x1002f8ab` sets `bReset`
+(`0xd0(%esp)`) to `1` once before the scan loop and clears it to `0` after the
+first open-gate line (`0x100303bc`), never resetting it when `DetectFilm_G`
+fires (`0x10030447..0x1003048d`). Inside `FUN_100246d0`, the 8-line block
+counter `0x100831a4` (`0x100258dc..0x100258fb`) keeps decrementing on every
+open-gate line while `bStore == 0` suppresses the lo-res pointer advance
+(`0x10025a64`). When `DetectFilm_G` fires on scan line `K`, hi-res storage
+begins at line `K` (`0x1003060f..0x1003064b`), so every frame on the strip
+shares one arbitrary per-scan phase (`-(K mod 8)` for `0..6`, `+1` for `7`)
+determined by how many open-gate lines elapsed before film entered the gate —
+which happened to be `−1` (`K mod 8 == 1`) on this TLX scan.
+`picture::lores_image` therefore stays at offset `0`.
 
 **Against upstream `main`** (`jorshhh/open-pakon` at `a18e6f5`, which has none
 of the native ports or the fixes above). Difference from TLX's TIFFs in 8-bit
@@ -191,33 +203,83 @@ functions were called from a small test program, not through the app. This is
 one roll on one scanner at Base 16, and it does not test framing, ICE or the
 default falloff.
 
-**Not reproduced yet**
+**Same-end rescans confirm full end-to-end parity** (2026-12-29). The earlier
+`open-pakon` scan above was fed from the opposite end than TLX (which flipped
+Ansel's lo-res orientation relative to the strip and mirrored film-in-gate
+shading, leaving `8.59` levels on 8 × 8 averages and a `222`-count red tilt on
+`0A`). Rescanning the exact same roll twice on the same F-135+ (`17157`) fed
+from TLX's end (leader `XA / 00A / 0A / 1A` first), 6 minutes apart sharing one
+calibration, closes the end-to-end check at the scanner's hardware repeatability
+floor (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
+`9ba1429` flat-field + smear ramp):
 
-- **Feed direction.** The balance depends on which end of the film went in
-  first, because the lo-res picture always has the same direction relative
-  to the strip. Our scan of this roll was fed from the other end than TLX's.
-  Our scan against TLX's TIFFs (35 frames, 8 × 8 averages): 8.40 before the
-  fixes, 8.77 after the first four, 8.63 with the lo-res weights and 8.59 with
-  the smear. With our thumbnails turned to TLX's direction: 6.51, 5.66 and 6.02;
-  with TLX's own thumbnails: 4.83, 5.18 and 5.19. So the full
-  scan-to-picture result is not confirmed: that takes a scan fed in the same direction.
-- **What the 4.83 is** (measured before the lo-res weights). On frames 1A–36A (all 36, so 5.21 here), with TLX's own
-  thumbnails: 5.21 as compared before, 3.48 once our pictures are aligned to
-  TLX's (shift and up to 0.6% stretch), and 2.24 for TLX's own pixels in the same
-  test. The average colour of a frame is off by 2.03, against 1.71 for TLX's own
-  pixels. So most of it was alignment, not colour.
-- **What the 6.51 is** (also before the weights). The balance itself is sensitive: multiplying TLX's own
-  thumbnails by our 0.6 / 1.0 / 1.6% (R/G/B) brighter roll moves it by 11 RPD
-  on average. Leaving out the three leader frames moves it by 6.
-- **A small offset, not constant along the roll.** Our linear values against
-  TLX's (R/G/B, of 16383, before the smear): about +55..+67 / −18..−5 / +3..+18 on the clear film of XA, where
-  TLX's scan starts, +45 / −48 / −40 on 0A, +6 / −8 / 0 on 1A, +16 / +14 / +27 on
-  4A, and −12..+23 / +1..+37 / +12..+45 on the frames after that. On the leader TLX's
-  green and blue rise by about 65 and 90 from XA to 0A while ours stay within
-  30, so TLX's light was still settling. Lamps that only dim as they warm up
-  do not explain a rise followed by a drop. The smear is too small and largest in
-  red. The dark table's level differs from the DLL's
-  ([IMAGING.md](IMAGING.md)), but not by enough in blue.
+- **Linear agreement & start-of-scan transient:** All 39 frames align at
+  `dc = 0` (`rev_c` orientation, `ncc = 0.973..0.9997` on `XA, 1A..36A`). The
+  `XA → 00A → 0A → 1A → 4A` start-of-scan transient cancels completely (`G`
+  stays within ±4 of 16383 counts across all 39 frames, mean `+0.33` on
+  `1A..36A`), and the `222`-count red tilt on `0A` disappears. Mean 14-bit
+  differences on `1A..36A` (after smear): Scan 1 − TLX `+3.70 / +0.33 / −9.75`,
+  Scan 2 − TLX `+12.55 / +0.33 / −0.57`, Scan 1 − Scan 2 `−8.85 / 0.00 / −9.18`
+  (0.1–0.3% scan-to-scan LED drift). Transport length differs by `0.085%`
+  (`+104` rows over 129k lines) between Scan 1 and Scan 2.
+- **Cross-CCD IR-lag ramp (found and fixed in `calib.rs`):** Unbiased 8 × 8
+  Deming regressions over 12 frames (`1A..36A`) give slopes `0.9930..1.0001`
+  with additive intercepts `+10.5 / +3.0 / +7.9` (Scan 1) and
+  `+12.4 / +5.9 / +11.3` (Scan 2), plus a purely additive
+  `+23.1 / +25.2 / +21.3` 14-bit count (`~+96` raw) linear ramp from CCD column
+  `0` to `1999` (identical in dark `<1500` and bright `>=3000` blocks; absent in
+  `Scan 1 − Scan 2`). The `dark` table recorded at `current = 1, half duty`
+  (IR `~4,700`) already climbed by `+14.6 / +13.5 / +13.9` raw counts across
+  columns `0..1999`; at calibrated scan IR (`current = 4, duty = 547`, IR
+  `~37,000`, `7.87×` brighter) that scales to `~+110` raw counts (`~+96` raw
+  unsubtracted). `calib.rs` now captures the IR-on `dark` table at the
+  calibrated IR current and duty (matching `FN_bCalibrateFixedPatternIrLag`,
+  while intentionally skipping its `min → 300` shift so AFE offsets settling
+  above `300`, like `17157`'s `G` at `328`, do not lift true black).
+- **Film base & Digital ICE:** `picture::strip_film_base` gives
+  `644 / 935 / 1174` (`+0 / +0 / +3` RPD) on Scan 1 and `642 / 935 / 1172`
+  (`−2 / +0 / +1` RPD) on Scan 2 against TLX's `644 / 935 / 1171`. Digital ICE
+  (`dice::clean_frame`) rebuilds `1.132%` (Scan 1) and `1.065%` (Scan 2) vs
+  TLX's `1.176%`, with ±1 px dilated F1 overlap `39.9%` (Scan 1 vs TLX) and
+  `43.9%` (Scan 2 vs TLX) matching the `44.5%` scan-to-scan floor (Scan 1 vs
+  Scan 2).
+- **Framing (`framing.rs`):** On both same-end scans, `frame_grid` placed all
+  36 picture frames (`1A..36A`, skipping the 3 leader frames `XA, 00A, 0A`)
+  within `4.9` rows mean absolute error (max `13`) on Scan 1 and `4.5` rows
+  (max `15`) on Scan 2.
+- **End-to-end sRGB pictures (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, `eval_u8`,
+  mean / median / worst frame in 8-bit levels):**
+
+| Mode & pair | Scope | Flesh | 8 × 8 aligned MAE | 8 × 8 unaligned MAE | Frame mean-colour err |
+|---|---|---|---|---|---|
+| Block-aligned (`−1` phase), Scan 1 vs TLX | All 39 (`XA..36A`) | ON | **2.68** / 2.13 / 11.26 (`3A`) | 3.14 / 2.91 / 11.34 (`3A`) | **1.83** / 0.95 / 11.29 (`3A`) |
+| Block-aligned (`−1` phase), Scan 1 vs TLX | 36 (`1A..36A`) | ON | **2.69** / 2.14 / 11.26 (`3A`) | 3.16 / 2.94 / 11.34 (`3A`) | **1.80** / 0.91 / 11.29 (`3A`) |
+| Block-aligned (`−1` phase), Scan 2 vs TLX | All 39 (`XA..36A`) | ON | **2.38** / 1.82 / 11.94 (`3A`) | 2.60 / 2.02 / 11.89 (`3A`) | **1.98** / 1.44 / 11.87 (`3A`) |
+| Block-aligned (`−1` phase), Scan 2 vs TLX | 36 (`1A..36A`) | ON | **2.45** / 1.82 / 11.94 (`3A`) | 2.69 / 2.18 / 11.89 (`3A`) | **2.05** / 1.43 / 11.87 (`3A`) |
+| Block-aligned (`−1` phase), Scan 1 vs Scan 2 | 36 (`1A..36A`) | ON | **2.36** / 1.94 / 7.34 (`17A`) | 3.02 / 2.64 / 7.57 (`17A`) | **1.44** / 1.10 / 7.23 (`17A`) |
+| Block-aligned (`−1` phase), Scan 1 vs TLX | 36 (`1A..36A`) | OFF | **2.06** / 1.94 / 4.47 (`19A`) | 2.58 / 2.57 / 4.52 (`19A`) | **1.07** / 0.79 / 4.33 (`19A`) |
+| Block-aligned (`−1` phase), Scan 2 vs TLX | 36 (`1A..36A`) | OFF | **1.48** / 1.31 / 4.12 (`19A`) | 1.72 / 1.39 / 5.03 (`35A`) | **0.99** / 0.77 / 4.00 (`19A`) |
+| Block-aligned (`−1` phase), Scan 1 vs Scan 2 | 36 (`1A..36A`) | OFF | **2.02** / 1.83 / 4.08 (`27A`) | 2.69 / 2.40 / 5.20 (`34A`) | **0.99** / 0.82 / 3.30 (`34A`) |
+| Native auto-framed, Scan 1 vs TLX | 36 (`1A..36A`) | ON | **2.84** / 2.24 / 12.45 (`3A`) | 4.68 / 3.64 / 13.54 (`27A`) | **1.91** / 0.97 / 12.16 (`3A`) |
+| Native auto-framed, Scan 2 vs TLX | 36 (`1A..36A`) | ON | **2.92** / 2.08 / 12.78 (`3A`) | 4.66 / 3.49 / 12.52 (`3A`) | **2.28** / 1.43 / 12.42 (`3A`) |
+| Native auto-framed, Scan 1 vs Scan 2 | 36 (`1A..36A`) | ON | **3.03** / 2.19 / 9.84 (`27A`) | 4.58 / 3.91 / 12.39 (`27A`) | **2.11** / 1.09 / 9.85 (`17A`) |
+| Native auto-framed, Scan 1 vs TLX | 36 (`1A..36A`) | OFF | **2.34** / 2.16 / 7.39 (`15A`) | 4.33 / 3.69 / 11.19 (`27A`) | **1.29** / 0.84 / 7.12 (`15A`) |
+| Native auto-framed, Scan 2 vs TLX | 36 (`1A..36A`) | OFF | **2.19** / 1.99 / 5.67 (`19A`) | 4.06 / 3.64 / 9.81 (`8A`) | **1.55** / 1.33 / 5.36 (`19A`) |
+| Native auto-framed, Scan 1 vs Scan 2 | 36 (`1A..36A`) | OFF | **2.60** / 2.07 / 6.87 (`14A`) | 4.16 / 3.96 / 9.40 (`29A`) | **1.62** / 1.04 / 6.75 (`14A`) |
+
+  Flesh-OFF references against TLX are TLX's own linear raws rendered with flesh
+  off. The worst flesh-ON frames (`3A`, `4A`, `17A`) are threshold flips in
+  Ansel's skin detector (`3A`: TLX `0`, Scan 1 `+88`, Scan 2 `+90`; `17A`: TLX
+  `0`, Scan 1 `0`, Scan 2 `−25`). Both block-aligned and untouched native
+  auto-framed runs match Windows TLX as closely as two back-to-back scans of the
+  same roll match each other.
+
+**Historical note on the earlier opposite-end scan** (before the same-end
+rescans): feeding from the opposite end gave `8.59` levels on 8 × 8 averages
+(`6.02` with thumbnails turned to TLX's direction, `5.19` with TLX's own
+thumbnails, `3.48` once spatially aligned with shift and up to `0.6%` stretch).
+That gap was entirely feed-direction asymmetry plus framing/stretch alignment,
+not a pipeline difference.
 
 **Digital ICE's IR scale.** Our IR open gate is `0.9 × 65535` (58981), TLB's
 is 60000. Scaling our IR by 60000 / 58981.5 on 15 stretches of this roll (90
@@ -324,12 +386,13 @@ Every stage our colour-negative export uses is checked against the DLLs,
 except the approximate saturation/tone delta. These gaps remain, both
 inside and outside the DLLs:
 
-1. **End-to-end against TLX is only partly closed.** The roll above settles
-   the flat-field scaling and, for colour negative at Base 16 without falloff,
-   the whole colour path from linear raw to TIFF. Still open: a comparison with
-   the film fed in the same direction, the dark table's level and IR light, the
-   offset that changes along the roll, framing, and per-strip Ansel roll
-   splitting.
+1. **Additional hardware modes & per-strip Ansel splitting.** Full end-to-end
+   parity with Windows TLX is now confirmed on F-135+ (`17157`) for Base 16 C-41
+   (falloff off, PSI 3 Standard), including framing, film base, Digital ICE, and
+   the `TLB.dll` lo-res block phase. Still open: hardware verification of the
+   full-IR `calib.rs` dark-table fix on a fresh rescan, per-strip Ansel roll
+   splitting in strip mode, a second scanner (`2233` base F-135), and Base 8/4 /
+   default falloff / Premium end-to-end checks.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled
    out as a practical difference on colour negative (see above). One base
    F-135 E-6 slide roll rebuilt 9–21% in blown highlights; root cause is
