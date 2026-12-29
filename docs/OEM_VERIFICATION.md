@@ -185,6 +185,29 @@ determined by how many open-gate lines elapsed before film entered the gate —
 which happened to be `−1` (`K mod 8 == 1`) on this TLX scan.
 `picture::lores_image` therefore stays at offset `0`.
 
+**Why `27A` flips** (2026-12-29). The flesh correction is dropped when the skin
+found covers less than `fleshCountThresh`, 0.625% of the picture, and `27A` sits
+on that limit. The limit on the skin probability comes from the first valley of
+a flat, noisy histogram, so it jumps between 44 and 100: at 60 or less the skin
+passes, at 72 or more it does not, and at 68 it can go either way. The face is
+mostly too bright to count; what is found is the hat's lining, the edge of the
+hair and the gloves. Our flesh code on each scan's lo-res pictures, all 39
+frames started −8 to +8 rows from TLX's crop:
+
+| Data | Starts of 17 with a shift | Shift when on, RPD | At TLX's crop |
+|---|---|---|---|
+| TLX's linear raws | 7 | −30 .. −48 | −40 (its start, `−1`) |
+| Scan 1 | 6 | −34 .. −46 | 0 |
+| Scan 2 | 6 | −28 .. −40 | 0 |
+| Rescan | 3 | −35 .. −48 | 0 |
+
+One row is enough to flip it, in TLX's data as in ours, so this is the OEM
+method's own instability and not a fault in the port. It is most of the frame's
+error: block-aligned, the rescan's `27A` is `10.63` levels from TLX with flesh on
+and `3.42` with it off on both sides. Auto-framed on Scan 2 the shift comes on
+(−42) and the error is `5.5`, against `11.5` at TLX's crop. The code stays as it
+is; a mean over several starts would repeat better but is not what TLX does.
+
 **Against upstream `main`** (`jorshhh/open-pakon` at `a18e6f5`, which has none
 of the native ports or the fixes above). Difference from TLX's TIFFs in 8-bit
 levels, falloff off on both sides, mean / median frame / worst frame:
