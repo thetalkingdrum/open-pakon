@@ -170,10 +170,10 @@ falloff off. Other starts, mean over the 39 frames:
 
 The largest jumps are frames where the flesh correction switches on or off (2A,
 3A, 5A, 27A), but the balance also moves by 3–7 RPD without it. A new scan puts
-the blocks somewhere else on the film, so two scans of one roll differ by about
-this much even in TLX [C]. Disassembly of PSI 3 `TLB.dll` (`3.1.0.28`, identical
+the blocks somewhere else on the film, so two scans of one roll should differ by
+about this much even in TLX [INF] (there is only one TLX scan). Disassembly of PSI 3 `TLB.dll` (`3.1.0.28`, identical
 in PSI 2.4 `1.2.0.17`) explains the `−1`: `0x1002f8ab` sets `bReset`
-(`0xd0(%esp)`) to `1` once before the scan loop and clears it to `0` after the
+(`0xd0(%esp)`) to `1` once per pass, before the line loop, and clears it to `0` after the
 first open-gate line (`0x100303bc`), never resetting it when `DetectFilm_G`
 fires (`0x10030447..0x1003048d`). Inside `FUN_100246d0`, the 8-line block
 counter `0x100831a4` (`0x100258dc..0x100258fb`) keeps decrementing on every
@@ -203,21 +203,24 @@ functions were called from a small test program, not through the app. This is
 one roll on one scanner at Base 16, and it does not test framing, ICE or the
 default falloff.
 
-**Same-end rescans confirm full end-to-end parity** (2026-12-29). The earlier
+**Same-end rescans agree with TLX to about scan-to-scan level** (2026-12-29).
+Both were made and evaluated with the old dark table (IR current 1, no
+`min → 300` shift), so they do not test the change to it described below. The earlier
 `open-pakon` scan above was fed from the opposite end than TLX (which flipped
 Ansel's lo-res orientation relative to the strip and mirrored film-in-gate
 shading, leaving `8.59` levels on 8 × 8 averages and a `222`-count red tilt on
 `0A`). Rescanning the exact same roll twice on the same F-135+ (`17157`) fed
 from TLX's end (leader `XA / 00A / 0A / 1A` first), 6 minutes apart sharing one
-calibration, closes the end-to-end check at the scanner's hardware repeatability
-floor (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
+calibration, brings the end-to-end difference close to that between the two
+scans (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
 `9ba1429` flat-field + smear ramp):
 
 - **Linear agreement & start-of-scan transient:** All 39 frames align at
   `dc = 0` (`rev_c` orientation, `ncc = 0.973..0.9997` on `XA, 1A..36A`). The
-  `XA → 00A → 0A → 1A → 4A` start-of-scan transient cancels completely (`G`
-  stays within ±4 of 16383 counts across all 39 frames, mean `+0.33` on
-  `1A..36A`), and the `222`-count red tilt on `0A` disappears. Mean 14-bit
+  `XA → 00A → 0A → 1A → 4A` start-of-scan transient mostly cancels: `G` stays
+  within about ±4 of 16383 counts (mean `+0.33` on `1A..36A`) except on `XA`
+  (`+7.2` in Scan 1), while Scan 1's `R` still runs `−4 / −17 / −13 / −1` over
+  `XA..1A`. The `222`-count red tilt on `0A` disappears. Mean 14-bit
   differences on `1A..36A` (after smear): Scan 1 − TLX `+3.70 / +0.33 / −9.75`,
   Scan 2 − TLX `+12.55 / +0.33 / −0.57`, Scan 1 − Scan 2 `−8.85 / 0.00 / −9.18`
   (0.1–0.3% scan-to-scan LED drift). Transport length differs by `0.085%`
@@ -227,15 +230,20 @@ floor (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
   with additive intercepts `+10.5 / +3.0 / +7.9` (Scan 1) and
   `+12.4 / +5.9 / +11.3` (Scan 2), plus a purely additive
   `+23.1 / +25.2 / +21.3` 14-bit count (`~+96` raw) linear ramp from CCD column
-  `0` to `1999` (identical in dark `<1500` and bright `>=3000` blocks; absent in
+  `0` to `1999` (within a few counts the same in dark `<1500` and bright
+  `>=3000` blocks, most apart in Scan 1's `B`, 23 against 16; nearly absent in
   `Scan 1 − Scan 2`). The `dark` table recorded at `current = 1, half duty`
   (IR `~4,700`) already climbed by `+14.6 / +13.5 / +13.9` raw counts across
   columns `0..1999`; at calibrated scan IR (`current = 4, duty = 547`, IR
   `~37,000`, `7.87×` brighter) that scales to `~+110` raw counts (`~+96` raw
   unsubtracted). `calib.rs` now captures the IR-on `dark` table at the
-  calibrated IR current and duty (matching `FN_bCalibrateFixedPatternIrLag`,
-  while intentionally skipping its `min → 300` shift so AFE offsets settling
-  above `300`, like `17157`'s `G` at `328`, do not lift true black).
+  calibrated IR current and duty and records its `min → 300` shift, as
+  `FN_bCalibrateFixedPatternIrLag` does. The shift is needed: the old ramp
+  averaged about `+12` over the line and hid an offset. In dark blocks `G` reads
+  `−12.2` / `−12.3` (Scan 1 / 2) at column `0`, so without the ramp and the
+  shift its mean would fall from `+0.33` to about `−12`; the shift gives back
+  about `7` [INF]. The rest is not explained, and a rescan has to confirm all of
+  this.
 - **Film base & Digital ICE:** `picture::strip_film_base` gives
   `644 / 935 / 1174` (`+0 / +0 / +3` RPD) on Scan 1 and `642 / 935 / 1172`
   (`−2 / +0 / +1` RPD) on Scan 2 against TLX's `644 / 935 / 1171`. Digital ICE
@@ -269,10 +277,13 @@ floor (`PAKON_OEM_FALLOFF=0`, PSI 3 Standard, Base 16, `native-complete`
 
   Flesh-OFF references against TLX are TLX's own linear raws rendered with flesh
   off. The worst flesh-ON frames (`3A`, `4A`, `17A`) are threshold flips in
-  Ansel's skin detector (`3A`: TLX `0`, Scan 1 `+88`, Scan 2 `+90`; `17A`: TLX
-  `0`, Scan 1 `0`, Scan 2 `−25`). Both block-aligned and untouched native
-  auto-framed runs match Windows TLX as closely as two back-to-back scans of the
-  same roll match each other.
+  Ansel's skin detector. `3A` goes the same way in both scans, so a small
+  systematic offset is more likely there than chance (`3A`: TLX `0`, Scan 1 `+88`, Scan 2 `+90`; `17A`: TLX
+  `0`, Scan 1 `0`, Scan 2 `−25`). On the 8 × 8 aligned mean, native auto-framed
+  runs match TLX at least as closely as the two scans match each other.
+  Block-aligned runs do so for Scan 2 with flesh off (`1.48` against `2.02`);
+  the others are slightly further off (`2.06` against `2.02` with flesh off,
+  `2.69` and `2.45` against `2.36` with it on).
 
 **Historical note on the earlier opposite-end scan** (before the same-end
 rescans): feeding from the opposite end gave `8.59` levels on 8 × 8 averages
@@ -386,11 +397,12 @@ Every stage our colour-negative export uses is checked against the DLLs,
 except the approximate saturation/tone delta. These gaps remain, both
 inside and outside the DLLs:
 
-1. **Additional hardware modes & per-strip Ansel splitting.** Full end-to-end
-   parity with Windows TLX is now confirmed on F-135+ (`17157`) for Base 16 C-41
-   (falloff off, PSI 3 Standard), including framing, film base, Digital ICE, and
-   the `TLB.dll` lo-res block phase. Still open: hardware verification of the
-   full-IR `calib.rs` dark-table fix on a fresh rescan, per-strip Ansel roll
+1. **The new dark table, additional hardware modes & per-strip Ansel splitting.**
+   On F-135+ (`17157`), Base 16 C-41 (falloff off, PSI 3 Standard), our pictures
+   differ from Windows TLX's by about as much as two scans of ours differ,
+   framing, film base and Digital ICE included, but with the old dark table.
+   Still open: a fresh rescan with the full-IR dark table and its `min → 300`
+   shift, per-strip Ansel roll
    splitting in strip mode, a second scanner (`2233` base F-135), and Base 8/4 /
    default falloff / Premium end-to-end checks.
 2. **Digital ICE slide highlight anomaly.** The IR open-gate scale is ruled

@@ -418,9 +418,10 @@ This implementation uses 0.12 / 0.12 / 0.12 / 0.08 for slide instead of the
 
 With an IR lane the dark table is then recorded again with only the IR LED on,
 at its calibrated current and duty, and each channel shifted so that its lowest
-column reads 300 (`FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`). We record
-the fixed-pattern dark table at the calibrated IR current and duty, and
-intentionally skip the `min → 300` shift ([IMAGING.md](IMAGING.md)).
+column reads 300 (`FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`). The gain and
+the smear above keep the first dark table. We record one dark table, at the
+calibrated IR current and duty, with the shift beside it (`dark_shift`), and use
+it for the gain and the smear too ([IMAGING.md](IMAGING.md)).
 
 **Cleaning check** (`FN_bCalibrateAfter` `0x1001dd80`, when enabled): on the
 open-gate table, skip 20 columns at each edge, slide a window and flag
@@ -432,7 +433,8 @@ gate). Defaults are registry values, not in the install.
 
 `pakon-scan` `calib` and `pakon-proto` `lightcal` run the OEM phases, with
 these differences, all verified on serial 3054 (F-135, Base 16 / 8 / 4, IR
-on and off):
+on and off) except the full-IR dark table of step 4 (2026-12-29), which has not
+run on a scanner yet:
 
 - IR on: dark-offset convergence (step 1) runs with the IR LED alone (current 1,
   half duty, LOW `0x80` = `0x02`) so reads can align on the IR block; after

@@ -89,15 +89,27 @@ fn leds(cur: [u32; 4]) -> LedValues {
 }
 
 /// LED currents and duties for the fixed-pattern dark table: RGB off, and
-/// with an IR lane the IR LED at its calibrated current and duty (matching
-/// TLB.dll's `FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`, without its
-/// `min -> 300` shift) so the dark table captures the full cross-CCD IR lag.
+/// with an IR lane the IR LED at its calibrated current and duty (as TLB.dll's
+/// `FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`; its shift is [`dark_shift`])
+/// so the dark table captures the full cross-CCD IR lag.
 fn dark_table_leds(ir: bool, cur: [u32; 4], duty: [u16; 4]) -> (LedValues, [u16; 4]) {
     if ir {
         (LedValues { r: 0, g: 0, b: 0, ir: cur[3] as u8 }, [0, 0, 0, duty[3]])
     } else {
         (LedValues { r: 0, g: 0, b: 0, ir: 0 }, [0; 4])
     }
+}
+
+/// How far each of R, G, B's dark table lies above the level that puts its
+/// lowest scan column at 300. With an IR lane TLB.dll takes this off the table
+/// it subtracts (`0x1001fc7f`..`0x1001fdf0`), but works out the gain and the
+/// smear without it, so it is recorded beside the table. `None` with IR off.
+fn dark_shift(res: &Cal) -> Option<[f64; 3]> {
+    let (lp, px0) = (res.line_px, res.px0);
+    if !res.ir || px0 >= lp || res.dark.len() < 3 * lp {
+        return None;
+    }
+    Some(std::array::from_fn(|c| res.dark[c * lp + px0..(c + 1) * lp].iter().copied().fold(f64::INFINITY, f64::min) - lc::DARK_TARGET))
 }
 
 fn run(link: &mut dyn Link, seq: &Seq, t: Duration) -> Result<(), ScanError> {
@@ -592,6 +604,9 @@ pub fn flat_json(model: Model, serial: u32, offset: u16, base: u32, film: Film, 
         })
         .collect();
     f += &format!("  \"smear\": [{}],\n", smear.join(", "));
+    if let Some(s) = dark_shift(res) {
+        f += &format!("  \"dark_shift\": [{:.1}, {:.1}, {:.1}],\n", s[0], s[1], s[2]);
+    }
     for (k, (key, tab)) in [("dark", &res.dark), ("bright", &res.bright)].iter().enumerate() {
         f += &format!("  \"{key}\": [\n");
         for c in 0..NCH {
@@ -648,6 +663,18 @@ mod tests {
         let s = iso_now();
         assert_eq!(s.len(), 20);
         assert!(s.ends_with('Z') && s.as_bytes()[10] == b'T');
+    }
+
+    #[test]
+    fn the_dark_shift_is_the_lowest_scan_column() {
+        let (lp, px0) = (30, 4);
+        let mut res = Cal { line_px: lp, px0, black_px: 2, ir: true, dark: vec![340.0; NCH * lp], bright: vec![60000.0; NCH * lp], ..Default::default() };
+        // lowest columns as on 17157: 306 / 327.7 / 299.2; the black pixels before the scan window do not count
+        (res.dark[10], res.dark[lp + 20], res.dark[2 * lp + px0], res.dark[0]) = (306.0, 327.7, 299.2, 100.0);
+        let j = flat_json(Model::F135Plus, 17157, 68, 16, Film::C41, &res, None);
+        assert!(j.contains("\"dark_shift\": [6.0, 27.7, -0.8],"), "{j}");
+        res.ir = false;
+        assert!(!flat_json(Model::F135Plus, 17157, 68, 16, Film::C41, &res, None).contains("dark_shift"));
     }
 
     #[test]
