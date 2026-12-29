@@ -385,9 +385,14 @@ rescan of [OEM_VERIFICATION.md](OEM_VERIFICATION.md)):
 
 | | Scan 1 | Scan 2 | Rescan | Leader pictures found | Blank frames |
 |---|---|---|---|---|---|
-| Before (one line per block) | 4.7 / 12 | 4.5 / 14 | 11.4 / 65 | 0 of 3 | 1, on the rescan |
+| Before, on the same ribbons (one line per block) | 4.7 / 12 | 4.5 / 14 | 11.4 / 65 | 0 of 3 | 1, on the rescan |
 | `Tlb` (default) | 8.4 / 73 (`6A`) | 5.6 / 22 | 5.5 / 20 | 3 of 3 | none |
 | `Steady` | 6.7 / 18 | 5.9 / 14 | 5.7 / 20 | 3 of 3 | none |
+
+"Before" is the old framing code on this branch's flat field. Upstream `main`,
+with its own, is 12, 14 and 17 rows off at worst and adds no blank frame
+([OEM_VERIFICATION.md](OEM_VERIFICATION.md), Full scans against upstream
+`main`).
 
 With the scan's level moved by up to ±2 steps (65 levels), `Tlb` puts some
 picture more than 23 rows off at 33, 16 and 8 of them, and adds a blank frame

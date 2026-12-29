@@ -342,6 +342,46 @@ roll on `17157`, from TLX's end, after a forced full calibration
   before, TLX `0`), and its mean colour is `0.08` levels off with flesh off.
   `4A`, `11A`, `17A` and `27A` also differ from TLX by 15 or more.
 
+**Full scans against upstream `main`** (2026-12-29). `main` (`a18e6f5`) and
+`native-complete` (`02f4609`) each ran their own app pipeline, `prescan` and
+`export_frames_with`, on the three same-end scans above, from one test program
+(PSI 3 Standard, falloff off, flesh and ICE on). Mean / median / worst frame
+against TLX's TIFFs in 8-bit levels, 8 × 8 averages, best of a few blocks'
+shift, `1A..36A`:
+
+| Scan | Crops | Upstream `main` | `native-complete` |
+|---|---|---|---|
+| Scan 1 | auto-framed | 8.37 / 7.57 / 21.71 (`3A`) | **3.79** / 2.89 / 12.88 (`3A`) |
+| Scan 2 | auto-framed | 9.04 / 8.61 / 26.12 (`3A`) | **3.56** / 2.96 / 12.63 (`3A`) |
+| Rescan | auto-framed | 9.00 / 8.58 / 22.49 (`3A`) | **3.69** / 3.30 / 11.70 (`4A`) |
+| Scan 1 | at TLX's positions | 8.14 / 7.07 / 22.88 (`3A`) | **3.39** / 2.45 / 15.41 (`5A`) |
+| Scan 2 | at TLX's positions | 7.96 / 7.00 / 21.53 (`3A`) | **2.81** / 1.81 / 12.66 (`3A`) |
+| Rescan | at TLX's positions | 8.75 / 8.48 / 21.53 (`3A`) | **3.42** / 2.87 / 11.06 (`4A`) |
+
+- About 2.4 times closer auto-framed (8.80 against 3.68 over the three scans)
+  and 2.6 times at TLX's positions (8.28 against 3.21). Auto-framed, `main` is
+  closer on 5 of the 108 pictures.
+- **Not the same setup as the tables above:** their block-aligned rows start the
+  lo-res picture at TLX's `−1`, here it starts at the crop's first row, as in the
+  app. Their auto-framed rows (`2.84`, `2.92` and `4.40`) used the earlier framing,
+  without the leader pictures; how much of the change to `3.79`, `3.56` and `3.69`
+  is the framing has not been separated.
+- **Linear level** (median frame, ours / TLX, R/G/B): `main` 1.20 / 1.18 / 1.17 on
+  Scans 1 and 2 and 1.23 / 1.21 / 1.21 on the rescan; `native-complete` 0.996 to
+  1.010.
+- **Film base:** `main` 517/820/1069, 514/820/1067 and 507/809/1053 against TLX's
+  644/935/1171; `native-complete` 644/935/1174, 642/935/1172 and 644/933/1167.
+- **Framing** (mean / worst row error): `main` 4.6 / 12, 4.7 / 14 and 6.6 / 17,
+  without the three leader pictures; `native-complete` (`Method::Tlb`) 8.4 / 73,
+  5.6 / 22 and 5.5 / 20, with them. Neither adds a blank frame. So `main` frames
+  `1A..36A` as well or better: the `65` rows and the 37th frame above came from
+  its framing code on our corrected ribbon, not from `main` as it is.
+- **Digital ICE:** the same in both, 43.2%, 44.5% and 25.6% F1 with TLX's repairs
+  (±1 px, counting the pixels each changed).
+- Scans 1 and 2 carry the calibration `main` makes (20 black pixels, the dark table
+  at IR current 1). The rescan does not, so `main` was given 20 black pixels, no
+  `dark_shift` and Scan 1's dark table for it; that is an approximation.
+
 **Historical note on the earlier opposite-end scan** (before the same-end
 rescans): feeding from the opposite end gave `8.59` levels on 8 × 8 averages
 (`6.02` with thumbnails turned to TLX's direction, `5.19` with TLX's own
