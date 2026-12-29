@@ -433,8 +433,8 @@ gate). Defaults are registry values, not in the install.
 
 `pakon-scan` `calib` and `pakon-proto` `lightcal` run the OEM phases, with
 these differences, all verified on serial 3054 (F-135, Base 16 / 8 / 4, IR
-on and off) except the full-IR dark table of step 4 (2026-12-29), which has not
-run on a scanner yet:
+on and off) except the full-IR dark table of step 4 (2026-12-29), which has run
+only on serial 17157 (F-135+, Base 16, IR on, one colour-negative roll):
 
 - IR on: dark-offset convergence (step 1) runs with the IR LED alone (current 1,
   half duty, LOW `0x80` = `0x02`) so reads can align on the IR block; after
