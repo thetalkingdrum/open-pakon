@@ -405,7 +405,8 @@ pub struct FdiaRoll {
     density_lut: OnceLock<Box<[[f64; 65536]; 3]>>,
     /// threads inside one render (Python's par.WORKERS decides the bands; 1 = one band, the export setting).
     pub workers: usize,
-    /// threads for roll-level class-stage, face detection, and UNDER_OVER analysis (default 3, clamped to 1..=3).
+    /// threads for roll-level class-stage and UNDER_OVER analysis (default 3, clamped to 1..=3). The face detector uses
+    /// every core, unless this is set below the default.
     pub analysis_workers: usize,
 }
 
@@ -940,6 +941,13 @@ impl FdiaRoll {
         self.analysis_workers.clamp(1, 3)
     }
 
+    /// Threads for the face detector: one per core. It reads only the ~375 px posts (under 1 MB a frame), so it does not
+    /// need the cap that keeps full frames in memory down. A caller that asked for fewer than the default gets that many.
+    fn face_workers(&self) -> usize {
+        if self.analysis_workers < ROLL_POOL_THREADS { return self.analysis_workers(); }
+        std::thread::available_parallelism().map_or(ROLL_POOL_THREADS, |n| n.get()).max(ROLL_POOL_THREADS)
+    }
+
     fn post_views(&self) -> Vec<uo_comp::Post<'_>> {
         self.posts.iter().map(|(img, h, w)| uo_comp::Post { img: img.as_slice(), h: *h, w: *w }).collect()
     }
@@ -1018,7 +1026,7 @@ impl FdiaRoll {
         }
         let pv = self.post_views();
         let faces = uo.faces();
-        let fr = Arc::new(face_roll::detect_roll(&uo.cls_data, &uo.conv_lut, &faces, None, &pv, None, self.analysis_workers())?);
+        let fr = Arc::new(face_roll::detect_roll(&uo.cls_data, &uo.conv_lut, &faces, None, &pv, None, self.face_workers())?);
         let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         g.cls_off = Some(fr.off.clone());
         g.face_roll = Some(Arc::clone(&fr));
